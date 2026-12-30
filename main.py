@@ -6,7 +6,7 @@ from inspect import Parameter, signature
 from time import monotonic
 
 from PySide6.QtCore import QTimer, Qt
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMenu, QStyle, QSystemTrayIcon
 
 from config.store import ConfigStore, CredentialError
 from core.bus import ChatEventBus
@@ -170,6 +170,21 @@ def build_overlay(
                 window.showNormal()
                 window.raise_()
 
+    # The tray remains clickable even when the overlay ignores mouse input.
+    if native and QSystemTrayIcon.isSystemTrayAvailable():
+        tray = QSystemTrayIcon(window.style().standardIcon(QStyle.StandardPixmap.SP_ComputerIcon), window)
+        menu = QMenu(window)
+        unlock = menu.addAction("Unlock click-through and show NullChat")
+        def recover() -> None:
+            streamer("click_through", False)
+            window.showNormal()
+            window.raise_()
+        unlock.triggered.connect(recover)
+        tray.setContextMenu(menu)
+        tray.setToolTip("NullChat — right-click to unlock")
+        tray.show()
+        window.tray = tray
+
     startup_applied = False
 
     def native_restore() -> None:
@@ -242,11 +257,10 @@ def build_overlay(
         if closed:
             return
         register_shortcuts(settings.streamer.click_through_hotkey, settings.streamer.toggle_visibility_hotkey)
-        requested_click = settings.streamer.click_through
         requested_capture = settings.streamer.capture_excluded
         settings.streamer.click_through = settings.streamer.capture_excluded = False
-        if requested_click:
-            streamer("click_through", True)
+        window.set_lock_indicator(False)
+        drawer.sync_streamer(hotkeys=False)
         if requested_capture:
             streamer("capture_excluded", True)
         startup_applied = True
@@ -298,7 +312,7 @@ def main(argv: list[str] | None = None) -> int:
     app = QApplication(sys.argv if argv is None else argv)
     app.setApplicationName("NullChat")
     app.setApplicationDisplayName("NullChat")
-    app.setApplicationVersion("0.2.0")
+    app.setApplicationVersion("0.2.1")
     window = build_overlay(app)
     window.show()
     return app.exec()

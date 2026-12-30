@@ -13,7 +13,7 @@ from PySide6.QtCore import (
 from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPainterPath, QPen, QTextCharFormat, QTextFormat, QTextLayout, QTextOption
 from PySide6.QtWidgets import (
     QAbstractItemView, QFrame, QHBoxLayout, QLineEdit, QListView, QPushButton, QSlider,
-    QSizePolicy, QStackedWidget, QStyledItemDelegate, QVBoxLayout, QWidget,
+    QSizeGrip, QSizePolicy, QStackedWidget, QStyledItemDelegate, QVBoxLayout, QWidget,
 )
 
 from config.store import Preferences, clamp_opacity
@@ -441,6 +441,10 @@ class OverlayWindow(QWidget):
         self.pages.addWidget(self.drawer)
         self.settings_button.toggled.connect(self._toggle_settings)
         body.addWidget(self.pages, 1)
+        self.resize_grip = QSizeGrip(shell)
+        self.resize_grip.setAccessibleName("Resize window")
+        self.resize_grip.setToolTip("Drag to resize")
+        body.addWidget(self.resize_grip, 0, Qt.AlignmentFlag.AlignRight)
         self._search_timer = QTimer(self)
         self._search_timer.setInterval(120)
         self._search_timer.setSingleShot(True)
@@ -558,7 +562,7 @@ class OverlayWindow(QWidget):
         with QSignalBlocker(self.lock_button):
             self.lock_button.setChecked(locked)
         self.lock_button.setText("◆" if locked else "◇")
-        text = (f"Click-through active · unlock with {self.settings.streamer.click_through_hotkey}"
+        text = (f"Click-through active · unlock with {self.settings.streamer.click_through_hotkey} or the system tray"
                 if locked else "Enable click-through")
         self.lock_button.setToolTip(text)
         self.lock_button.setAccessibleName(text)

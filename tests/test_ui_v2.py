@@ -358,12 +358,15 @@ def test_native_hotkeys_unlock_and_toggle_overlay_visibility(app, tmp_path):
     settings = AppSettings()
     settings.streamer.click_through_hotkey = "Ctrl+Alt+Shift+F9"
     settings.streamer.toggle_visibility_hotkey = "Ctrl+Alt+Shift+F10"
+    settings.streamer.click_through = True
     store.save_settings(settings)
     overlay = build_overlay(app, store, connector_factory=lambda bus: {}, native_tools=True)
     try:
         overlay.show()
         app.processEvents()
         hwnd = int(overlay.winId())
+        assert not overlay.settings.streamer.click_through
+        assert not style(hwnd, win32_tools.GWL_EXSTYLE) & win32_tools.WS_EX_TRANSPARENT
         overlay.lock_button.click()
         assert overlay.settings.streamer.click_through is True
         assert style(hwnd, win32_tools.GWL_EXSTYLE) & win32_tools.WS_EX_TRANSPARENT
@@ -380,6 +383,12 @@ def test_native_hotkeys_unlock_and_toggle_overlay_visibility(app, tmp_path):
         assert not overlay.isVisible()
         hotkey(2, 0x79)
         assert overlay.isVisible()
+        if hasattr(overlay, "tray"):
+            overlay.lock_button.click()
+            assert style(hwnd, win32_tools.GWL_EXSTYLE) & win32_tools.WS_EX_TRANSPARENT
+            overlay.tray.contextMenu().actions()[0].trigger()
+            assert not overlay.settings.streamer.click_through
+            assert not style(hwnd, win32_tools.GWL_EXSTYLE) & win32_tools.WS_EX_TRANSPARENT
     finally:
         overlay.close()
 

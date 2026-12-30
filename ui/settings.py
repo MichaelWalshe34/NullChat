@@ -412,7 +412,7 @@ class SettingsDrawer(QWidget):
             status = self.stream_status[field] = plain_label(name="muted")
             status.setWordWrap(True)
             box.addWidget(status)
-        note = plain_label("Set and apply an unlock shortcut before enabling click-through. Capture exclusion does not protect against every capture method.", "detail")
+        note = plain_label("Set and apply an unlock shortcut before enabling click-through. You can also right-click the NullChat system tray icon to unlock. Capture exclusion does not protect against every capture method.", "detail")
         note.setWordWrap(True)
         box.addWidget(note)
         for field, label in (("click_through_hotkey", "Click-through unlock"), ("toggle_visibility_hotkey", "Show / hide overlay")):
