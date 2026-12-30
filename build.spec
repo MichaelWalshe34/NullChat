@@ -12,10 +12,12 @@ imageformats = Path(QLibraryInfo.path(QLibraryInfo.LibraryPath.PluginsPath)) / "
 image_plugins = [(str(imageformats / f"{plugin}.dll"), "PySide6/plugins/imageformats")
                  for plugin in ("qgif", "qwebp", "qjpeg", "qico", "qsvg")
                  if (imageformats / f"{plugin}.dll").is_file()]
+spinbox_icons = [(str(Path(SPECPATH) / "ui" / f"spinbox-{direction}.svg"), "ui")
+                 for direction in ("up", "down")]
 
 analysis = Analysis(
     ["main.py"],
-    datas=copy_metadata("keyring"),
+    datas=copy_metadata("keyring") + spinbox_icons,
     binaries=image_plugins,
     hiddenimports=[
         "keyring.backends.Windows",

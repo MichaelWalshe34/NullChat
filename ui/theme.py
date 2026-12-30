@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 from core.settings_schema import AppearanceSettings, resolve_theme_colors
 
 PLATFORM_LABEL = {"twitch": "TW", "youtube": "YT", "tiktok": "TT"}
 PLATFORM_NAME = {"twitch": "Twitch", "youtube": "YouTube", "tiktok": "TikTok"}
 STATUS_COLOR = {"connected": "#7FFFD4", "connecting": "#FFE08A", "disconnected": "#A7B2C3", "error": "#FF8FA3"}
+ASSET_DIR = Path(__file__).resolve().parent.as_posix()
 
 
 def rgba(color: str, opacity: float) -> str:
@@ -40,6 +43,20 @@ def build_stylesheet(appearance: AppearanceSettings) -> str:
         background: {c.surface_alt}; border: 1px solid {c.border}; border-radius: 5px;
         padding: 4px 7px; min-height: 15px;
     }}
+    QSpinBox, QDoubleSpinBox {{ padding-right: 26px; min-height: 20px; }}
+    QSpinBox::up-button, QSpinBox::down-button, QDoubleSpinBox::up-button, QDoubleSpinBox::down-button {{
+        subcontrol-origin: border; width: 20px; height: 13px; margin-right: 2px;
+        background: {c.surface}; border-left: 1px solid {c.border};
+    }}
+    QSpinBox::up-button, QDoubleSpinBox::up-button {{ subcontrol-position: top right; margin-top: 2px; }}
+    QSpinBox::down-button, QDoubleSpinBox::down-button {{ subcontrol-position: bottom right; margin-bottom: 2px; }}
+    QSpinBox::up-button:hover, QSpinBox::down-button:hover,
+    QDoubleSpinBox::up-button:hover, QDoubleSpinBox::down-button:hover {{ background: {c.border}; }}
+    QSpinBox::up-arrow, QSpinBox::down-arrow, QDoubleSpinBox::up-arrow, QDoubleSpinBox::down-arrow {{
+        width: 11px; height: 8px;
+    }}
+    QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {{ image: url("{ASSET_DIR}/spinbox-up.svg"); }}
+    QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {{ image: url("{ASSET_DIR}/spinbox-down.svg"); }}
     #header QPushButton {{ font-size: 12px; padding: 0 3px; min-height: 0; }}
     #brand {{ font-size: 13px; }}
     QPushButton:hover, QTabBar::tab:hover {{ color: {c.accent_primary}; }}

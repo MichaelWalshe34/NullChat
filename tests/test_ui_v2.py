@@ -9,7 +9,7 @@ import pytest
 from PySide6.QtCore import QCoreApplication, QEvent, QPoint, QRect, QThread, Qt
 from PySide6.QtGui import QGuiApplication, QMovie
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QMessageBox
+from PySide6.QtWidgets import QMessageBox, QStyle, QStyleOptionSpinBox
 
 from test_ui_config import MemoryKeyring, app, chat, window
 from config.store import ConfigStore
@@ -126,6 +126,25 @@ def test_live_preview_density_fields_and_reset(window, app):
     assert window.settings.appearance == AppearanceSettings()
 
 
+def test_appearance_spinbox_arrow_buttons_step_values(window, app):
+    window.open_page(1)
+    page = window.drawer.tabs.currentWidget()
+    for field in ("font_size", "line_height"):
+        spin = window.drawer.appearance_controls[field]
+        page.ensureWidgetVisible(spin)
+        app.processEvents()
+        option = QStyleOptionSpinBox()
+        spin.initStyleOption(option)
+        up, down = [spin.style().subControlRect(QStyle.ComplexControl.CC_SpinBox, option, arrow, spin)
+                    for arrow in (QStyle.SubControl.SC_SpinBoxUp, QStyle.SubControl.SC_SpinBoxDown)]
+        assert spin.rect().contains(up) and spin.rect().contains(down) and not up.intersects(down)
+        start = spin.value()
+        QTest.mouseClick(spin, Qt.MouseButton.LeftButton, pos=up.center())
+        assert spin.value() > start
+        QTest.mouseClick(spin, Qt.MouseButton.LeftButton, pos=down.center())
+        assert spin.value() == start
+
+
 def test_full_restore_through_dialog(app, tmp_path, monkeypatch):
     store = ConfigStore(tmp_path, MemoryKeyring())
     store.set_twitch_oauth_token("private-test")
@@ -148,8 +167,10 @@ def test_full_restore_through_dialog(app, tmp_path, monkeypatch):
 
 def test_native_safe_plain_layout_and_inline_emote(window):
     token = EmoteToken("1", "wave", "7tv", "https://cdn.7tv.app/emote/1", True)
-    payload = "<img src=x onerror=alert(1)> &lt;script&gt;"
-    row = ChatMessage("1", "twitch", "<b>user</b>", payload, 0, badges=["<u>Mod</u>"],
+    raw = "<img src=x onerror=alert(1)><b>hi</b>"
+    payload = raw + " &lt;script&gt;alert(1)&lt;/script&gt; &amp; don&#x27;t"
+    displayed = raw + " <script>alert(1)</script> & don't"
+    row = ChatMessage("1", "twitch", "&lt;b&gt;user&lt;/b&gt;", payload, 0, badges=["<u>Mod</u>"],
                       segments=[MessageSegment("text", payload), MessageSegment("emote", emote=token)])
     window.pool.cache = Mock(get=Mock(return_value=None))
     window.settings.appearance.animations_enabled = False
@@ -157,9 +178,25 @@ def test_native_safe_plain_layout_and_inline_emote(window):
     window.append_messages([row])
     index = window.model.index(0, 0)
     layout, _ = window.delegate._row_layout(window.feed.viewport().width(), index)
-    assert layout.text() == f"[TW]  <b>user</b>  <u>Mod</u>  {payload}\u2003"
+    assert layout.text() == f"[TW]  <b>user</b>  <u>Mod</u>  {displayed}\u2003"
+    assert window.model.data(index) == f"[TW]  <b>user</b>  {displayed}"
+    assert all(span.start + span.length <= layout.text().index(raw) or span.start >= layout.text().index(raw) + len(displayed)
+               for span in layout.formats())
+    assert row.text == payload and row.segments[0].text == payload
     assert window.feed.viewport().grab().size().width() > 0
     window.pool.cache.request_fetch.assert_called_once()
+
+
+def test_plain_system_text_and_emote_fallback_decode_entities_once(window):
+    token = EmoteToken("1", "&lt;wave&gt; &amp;amp;", "7tv", "", False)
+    window.append_messages([
+        ChatMessage("1", "twitch", "Mint &amp; Lilac", "", 0, system_text="&lt;i&gt;Ready&lt;/i&gt;"),
+        ChatMessage("2", "twitch", "Nova", token.code, 0, segments=[MessageSegment("emote", emote=token)]),
+    ])
+    for i, displayed in enumerate(("[TW]  Mint & Lilac  <i>Ready</i>", "[TW]  Nova  <wave> &amp;")):
+        index = window.model.index(i, 0)
+        layout, _ = window.delegate._row_layout(window.feed.viewport().width(), index)
+        assert layout.text() == window.model.data(index, Qt.ItemDataRole.AccessibleTextRole) == displayed
 
 
 # Two frames; no network or installed third-party player required.
@@ -304,6 +341,47 @@ def test_global_hotkey_remaps_without_losing_previous_registration(app, monkeypa
     manager.unregister_all()
     user.UnregisterHotKey.assert_called_with(123, 2)
     mock_app.removeNativeEventFilter.assert_called_once_with(manager)
+
+
+def test_native_hotkeys_unlock_and_toggle_overlay_visibility(app, tmp_path):
+    if not win32_tools.native_window_supported():
+        pytest.skip("requires the real Windows Qt backend")
+    user = ctypes.WinDLL("user32", use_last_error=True)
+    wt = win32_tools.wintypes
+    post = user.PostMessageW
+    post.argtypes = wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM
+    post.restype = wt.BOOL
+    style = user.GetWindowLongW
+    style.argtypes = wt.HWND, ctypes.c_int
+    style.restype = wt.LONG
+    store = ConfigStore(tmp_path, MemoryKeyring())
+    settings = AppSettings()
+    settings.streamer.click_through_hotkey = "Ctrl+Alt+Shift+F9"
+    settings.streamer.toggle_visibility_hotkey = "Ctrl+Alt+Shift+F10"
+    store.save_settings(settings)
+    overlay = build_overlay(app, store, connector_factory=lambda bus: {}, native_tools=True)
+    try:
+        overlay.show()
+        app.processEvents()
+        hwnd = int(overlay.winId())
+        overlay.lock_button.click()
+        assert overlay.settings.streamer.click_through is True
+        assert style(hwnd, win32_tools.GWL_EXSTYLE) & win32_tools.WS_EX_TRANSPARENT
+
+        def hotkey(slot, key):
+            assert post(hwnd, win32_tools.WM_HOTKEY, slot, (key << 16) | 7)
+            QTest.qWait(100)
+
+        hotkey(1, 0x78)  # F9
+        assert overlay.settings.streamer.click_through is False
+        assert not style(hwnd, win32_tools.GWL_EXSTYLE) & win32_tools.WS_EX_TRANSPARENT
+        assert overlay.isVisible()
+        hotkey(2, 0x79)  # F10
+        assert not overlay.isVisible()
+        hotkey(2, 0x79)
+        assert overlay.isVisible()
+    finally:
+        overlay.close()
 
 
 def test_multi_monitor_clamping(window, monkeypatch):
