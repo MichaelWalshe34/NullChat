@@ -1,5 +1,6 @@
 ﻿import asyncio
 import threading
+from concurrent.futures import TimeoutError as FutureTimeout
 
 from core.models import BaseConnector, ConnectionStatus
 from connectors.backoff import backoff
@@ -11,13 +12,89 @@ class RetryError(Exception):
         self.delay = delay
 
 
+class StopConnection(Exception):
+    pass
+
+
+class AsyncRuntime:
+    def __init__(self):
+        self._lock = threading.RLock()
+        self._thread = None
+        self._loop = None
+        self._tasks = {}
+
+    def _start_loop(self):
+        if self._thread and self._thread.is_alive():
+            if self._loop is None or not self._loop.is_running():
+                raise RuntimeError('Connector runtime is still shutting down.')
+            return
+        ready = threading.Event()
+
+        def run():
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+            self._loop = loop
+            loop.call_soon(ready.set)
+            try:
+                loop.run_forever()
+            finally:
+                pending = asyncio.all_tasks(loop)
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+                loop.run_until_complete(loop.shutdown_asyncgens())
+                loop.close()
+
+        self._thread = threading.Thread(target=run, name='nullchat-async', daemon=True)
+        self._thread.start()
+        if not ready.wait(5):
+            raise RuntimeError('Connector runtime did not start.')
+
+    async def _cancel(self, connector):
+        task = self._tasks.pop(connector, None)
+        if task:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    def start(self, connector, channel, secret):
+        with self._lock:
+            self._start_loop()
+            async def replace():
+                await self._cancel(connector)
+                self._tasks[connector] = asyncio.create_task(connector._run(channel, secret))
+            future = asyncio.run_coroutine_threadsafe(replace(), self._loop)
+            try:
+                future.result(timeout=5)
+            except FutureTimeout:
+                future.cancel()
+                raise RuntimeError('Connector restart timed out.') from None
+
+    def stop(self, connector):
+        with self._lock:
+            if not self._thread or not self._thread.is_alive():
+                return
+            future = asyncio.run_coroutine_threadsafe(self._cancel(connector), self._loop)
+            try:
+                future.result(timeout=5)
+            except FutureTimeout:
+                future.cancel()
+                raise RuntimeError('Connector shutdown timed out.') from None
+            if not self._tasks:
+                self._loop.call_soon_threadsafe(self._loop.stop)
+                self._thread.join(timeout=5)
+                if self._thread.is_alive():
+                    raise RuntimeError('Connector runtime shutdown timed out.')
+                self._thread = self._loop = None
+
+
+_runtime = AsyncRuntime()
+
+
 class ManagedConnector(BaseConnector):
     def __init__(self, bus):
         super().__init__(bus)
         self._control = threading.RLock()
-        self._thread = None
-        self._loop = None
-        self._task = None
 
     @property
     def status(self):
@@ -28,33 +105,11 @@ class ManagedConnector(BaseConnector):
 
     def start(self, channel_or_id, secret=None):
         with self._control:
-            self.stop()
-            ready = threading.Event()
-            def run():
-                loop = asyncio.new_event_loop()
-                asyncio.set_event_loop(loop)
-                self._loop = loop
-                self._task = loop.create_task(self._run(channel_or_id, secret))
-                ready.set()
-                try:
-                    loop.run_until_complete(self._task)
-                except asyncio.CancelledError:
-                    pass
-                finally:
-                    loop.run_until_complete(loop.shutdown_asyncgens())
-                    loop.close()
-            self._thread = threading.Thread(target=run, name=f'nullchat-{self.platform}', daemon=True)
-            self._thread.start()
-            ready.wait()
+            _runtime.start(self, channel_or_id, secret)
 
     def stop(self):
         with self._control:
-            thread, loop, task = self._thread, self._loop, self._task
-            if thread and thread.is_alive():
-                if loop and task and not loop.is_closed():
-                    loop.call_soon_threadsafe(task.cancel)
-                thread.join()
-            self._thread = self._loop = self._task = None
+            _runtime.stop(self)
             self._status('disconnected')
 
     async def _run(self, channel, secret):
@@ -67,6 +122,8 @@ class ManagedConnector(BaseConnector):
                 await asyncio.sleep(1)
             except asyncio.CancelledError:
                 raise
+            except StopConnection:
+                return
             except Exception as exc:
                 delay = max(backoff(attempt), getattr(exc, 'delay', 0))
                 self._status('error', self._safe_error(exc))

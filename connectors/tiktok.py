@@ -62,7 +62,11 @@ class TikTokConnector(ManagedConnector):
             delay = cooldown(getattr(response, 'headers', {}))
             if 'RateLimit' in name or getattr(response, 'status_code', None) == 429:
                 if not delay:
-                    delay = max(60, getattr(exc, 'retry_after', 0) or 0)
+                    try:
+                        retry_after = getattr(exc, 'retry_after', 0) or 0
+                        delay = max(60, float(retry_after))
+                    except Exception:
+                        delay = 60
                 raise RetryError(f'TikTok signing rate limit; retrying in {delay:.0f} seconds.', delay) from None
             if 'Offline' in name:
                 raise RetryError('TikTok user is offline; retrying.') from None

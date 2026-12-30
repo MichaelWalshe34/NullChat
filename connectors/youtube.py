@@ -7,7 +7,7 @@ from urllib.parse import parse_qs, urlparse
 import httpx
 from core.models import ChatMessage
 from connectors.backoff import cooldown
-from connectors.runtime import ManagedConnector, RetryError
+from connectors.runtime import ManagedConnector, RetryError, StopConnection
 from connectors.sanitize import clean
 
 BASE = 'https://youtube.googleapis.com/youtube/v3'
@@ -23,7 +23,7 @@ def video_id(value):
     if host in ('youtu.be', 'www.youtu.be'):
         candidate = parts[0]
     elif host in ('youtube.com', 'www.youtube.com', 'm.youtube.com'):
-        candidate = parse_qs(url.query).get('v', [''])[0] if url.path == '/watch' else parts[1] if len(parts) > 1 and parts[0] == 'live' else ''
+        candidate = parse_qs(url.query).get('v', [''])[0] if url.path == '/watch' else parts[1] if len(parts) > 1 and parts[0] in ('live', 'shorts') else ''
     else:
         candidate = ''
     return candidate if re.fullmatch(r'[\w-]{11}', candidate) else ''
@@ -85,7 +85,19 @@ class YouTubeConnector(ManagedConnector):
                     continue
                 try:
                     async with client.stream('GET', BASE + '/liveChat/messages/stream', params=params) as response:
-                        if response.status_code in (400, 403, 404, 405, 501) and not cooldown(response.headers):
+                        if response.status_code in (400, 403, 404, 405, 501):
+                            if response.status_code == 403:
+                                await response.aread()
+                                try:
+                                    error = response.json().get('error', {})
+                                    reasons = {item.get('reason') for item in error.get('errors', [])}
+                                    reasons.add(error.get('status'))
+                                except (ValueError, AttributeError, TypeError):
+                                    reasons = set()
+                                if reasons & {'quotaExceeded', 'rateLimitExceeded', 'userRateLimitExceeded', 'dailyLimitExceeded', 'RESOURCE_EXHAUSTED'}:
+                                    self._check(response)
+                            if cooldown(response.headers):
+                                self._check(response)
                             polling = True
                             continue
                         self._check(response)
@@ -106,8 +118,8 @@ class YouTubeConnector(ManagedConnector):
     def _check(self, response):
         if response.status_code == 429 or response.status_code >= 400:
             delay = cooldown(response.headers)
-            if response.status_code in (403, 429) and not delay:
-                delay = 60
+            if response.status_code == 403 or (response.status_code == 429 and not delay):
+                delay = max(60, delay)
             raise RetryError(f'YouTube API returned HTTP {response.status_code}; check access or quota.', delay)
 
     def _process(self, payload, params):
@@ -121,4 +133,9 @@ class YouTubeConnector(ManagedConnector):
                 timestamp = datetime.fromisoformat(snippet.get('publishedAt', '').replace('Z', '+00:00')).timestamp()
             except ValueError:
                 timestamp = time.time()
-            self._bus.publish_message(ChatMessage(str(item.get('id', '')), 'youtube', clean(author.get('displayName', '')), clean(snippet.get('displayMessage', '')), timestamp))
+            text = snippet.get('displayMessage') or snippet.get('textMessageDetails', {}).get('messageText', '')
+            badges = [label for key, label in (('isChatOwner', 'owner'), ('isChatModerator', 'mod'), ('isChatSponsor', 'sponsor'), ('isVerified', 'verified')) if author.get(key)]
+            self._bus.publish_message(ChatMessage(str(item.get('id', '')), 'youtube', clean(author.get('displayName', '')), clean(text), timestamp, badges=badges))
+        if payload.get('offlineAt'):
+            self._status('disconnected', 'YouTube live chat has ended.')
+            raise StopConnection()
