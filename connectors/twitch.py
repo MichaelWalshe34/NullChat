@@ -75,6 +75,8 @@ class TwitchConnector(ManagedConnector):
                     while not (welcome and joined):
                         data = await ws.recv()
                         for line in data.splitlines():
+                            if line.startswith('@'):
+                                self._message(line)
                             if line.startswith('PING'):
                                 await ws.send('PONG' + line[4:])
                             if 'Login authentication failed' in line or 'Login unsuccessful' in line:
@@ -121,5 +123,5 @@ class TwitchConnector(ManagedConnector):
         badges = [clean(x.split('/')[0]) for x in tags.get('badges', '').split(',') if x]
         roles = [role for role in ('broadcaster', 'moderator', 'vip', 'subscriber') if role in badges or (role == 'moderator' and tags.get('mod') == '1')]
         event = 'message' if command == 'PRIVMSG' else 'raid' if notice == 'raid' else 'subscription'
-        metadata = {key: clean(tags.get('msg-param-' + key, '')) for key in ('months', 'viewers', 'sub-plan') if tags.get('msg-param-' + key)}
+        metadata = {key: clean(tags_decode(tags.get('msg-param-' + key, ''))) for key in ('months', 'viewers', 'sub-plan', 'cumulative-months', 'viewerCount', 'displayName') if tags.get('msg-param-' + key)}
         self._publish(ChatMessage(tags.get('id', ''), 'twitch', clean(username), clean(text), timestamp, color(tags.get('color', '')), badges, event_type=event, author_id=clean(tags.get('user-id', '')), channel=clean(channel), roles=roles, system_text=clean(tags_decode(tags.get('system-msg', ''))), metadata=metadata, segments=parse_twitch_emotes(text, tags.get('emotes', ''))))

@@ -31,7 +31,7 @@ def parse_twitch_emotes(text, tag):
         if start > cursor:
             result.append(MessageSegment('text', clean_preserve_spaces(text[cursor:start])))
         code = clean_preserve_spaces(text[start:end + 1])
-        result.append(MessageSegment('emote', emote=EmoteToken(emote_id, code, 'twitch', url, animated=True)))
+        result.append(MessageSegment('emote', code, EmoteToken(emote_id, code, 'twitch', url, animated=True)))
         cursor = end + 1
     if cursor < len(text) or not result:
         result.append(MessageSegment('text', clean_preserve_spaces(text[cursor:])))
@@ -47,16 +47,24 @@ class EmoteCatalog:
         self._lock = threading.RLock()
         self._loading = set()
         self._loaded = {}
+        self._last_channel = None
+        self._generation = 0
         self._closed = False
 
     def set_enabled(self, providers):
+        reload_channel = None
         with self._lock:
             for provider, enabled in providers.items():
                 if provider in self._enabled:
                     if self._enabled[provider] != bool(enabled):
                         self._loaded.clear()
-                    self._enabled[provider] = bool(enabled)
-                    self._status[provider] = 'idle' if enabled else 'disabled'
+                        self._generation += 1
+                        if provider != 'twitch' and enabled:
+                            reload_channel = self._last_channel
+                        self._enabled[provider] = bool(enabled)
+                        self._status[provider] = 'idle' if enabled else 'disabled'
+        if reload_channel:
+            self.ensure_channel(*reload_channel)
 
     def provider_status(self):
         with self._lock:
@@ -136,15 +144,21 @@ class EmoteCatalog:
     def ensure_channel(self, room_id, channel=''):
         key = (str(room_id), str(channel))
         with self._lock:
+            self._last_channel = key
             if key in self._loading or time.monotonic() - self._loaded.get(key, 0) < 300 or self._closed or not any(self._enabled[p] for p in ('7tv', 'bttv', 'ffz')):
                 return
             self._loading.add(key)
+            generation = self._generation
         def run():
             try: asyncio.run(self.load_channel(*key))
             finally:
                 with self._lock:
                     self._loading.discard(key)
-                    self._loaded[key] = time.monotonic()
+                    reload_channel = self._last_channel if generation != self._generation else None
+                    if reload_channel is None:
+                        self._loaded[key] = time.monotonic()
+                if reload_channel:
+                    self.ensure_channel(*reload_channel)
         threading.Thread(target=run, name='nullchat-emotes', daemon=True).start()
 
     def expand(self, segments):
@@ -163,7 +177,8 @@ class EmoteCatalog:
             for match in pattern.finditer(raw):
                 if match.start() > cursor:
                     output.append(MessageSegment('text', clean_preserve_spaces(raw[cursor:match.start()])))
-                output.append(MessageSegment('emote', emote=tokens[match.group()]))
+                token = tokens[match.group()]
+                output.append(MessageSegment('emote', token.code, token))
                 cursor = match.end()
             if cursor < len(raw):
                 output.append(MessageSegment('text', clean_preserve_spaces(raw[cursor:])))

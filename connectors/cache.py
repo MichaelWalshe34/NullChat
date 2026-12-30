@@ -158,7 +158,10 @@ class BoundedMediaCache(EmoteCacheInterface):
             loop, thread = self._loop, self._thread
         if loop and loop.is_running():
             loop.call_soon_threadsafe(loop.stop)
-            if thread is not threading.current_thread(): thread.join(5)
+            if thread is not threading.current_thread():
+                thread.join(5)
+                with self._lock:
+                    self._loop = self._thread = None
         elif self._owned and self._client:
             try:
                 loop = asyncio.get_running_loop()

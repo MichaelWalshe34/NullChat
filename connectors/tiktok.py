@@ -21,13 +21,17 @@ def username(value):
 def _avatar(user):
     for field in ('avatar_thumb', 'profile_picture'):
         value = getattr(user, field, None)
-        urls = value if isinstance(value, (list, tuple)) else getattr(value, 'url_list', [])
-        if isinstance(value, str):
-            urls = [value]
-        for url in urls or []:
-            valid = validate_avatar_url(url)
-            if valid:
-                return valid
+        candidates = [value] if isinstance(value, (str, list, tuple)) else [getattr(value, name, None) for name in ('m_urls', 'url_list', 'urls')]
+        for urls in candidates:
+            if isinstance(urls, str):
+                urls = [urls]
+            try:
+                for url in urls or []:
+                    valid = validate_avatar_url(url)
+                    if valid:
+                        return valid
+            except TypeError:
+                continue
     return ''
 
 

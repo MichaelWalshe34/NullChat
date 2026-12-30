@@ -110,7 +110,7 @@ class ManagedConnector(BaseConnector):
         return self._bus.get_status(self.platform)
 
     def _status(self, state, detail=''):
-        self._bus.publish_status(ConnectionStatus(self.platform, state, detail))
+        self._bus.publish_status(ConnectionStatus(self.platform, state, detail, updated_at=time.time()))
 
     def start(self, channel_or_id, secret=None):
         with self._control:
