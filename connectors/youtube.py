@@ -5,7 +5,7 @@ import time
 from urllib.parse import parse_qs, urlparse
 
 import httpx
-from core.models import ChatMessage
+from core.models import ChatMessage, validate_avatar_url
 from connectors.backoff import cooldown
 from connectors.runtime import ManagedConnector, RetryError, StopConnection
 from connectors.sanitize import clean
@@ -135,7 +135,9 @@ class YouTubeConnector(ManagedConnector):
                 timestamp = time.time()
             text = snippet.get('displayMessage') or snippet.get('textMessageDetails', {}).get('messageText', '')
             badges = [label for key, label in (('isChatOwner', 'owner'), ('isChatModerator', 'mod'), ('isChatSponsor', 'sponsor'), ('isVerified', 'verified')) if author.get(key)]
-            self._bus.publish_message(ChatMessage(str(item.get('id', '')), 'youtube', clean(author.get('displayName', '')), clean(text), timestamp, badges=badges))
+            roles = [label for key, label in (('isChatOwner', 'broadcaster'), ('isChatModerator', 'moderator'), ('isChatSponsor', 'member'), ('isVerified', 'verified')) if author.get(key)]
+            event = 'subscription' if snippet.get('type') in ('newSponsorEvent', 'memberMilestoneChatEvent', 'membershipGiftingEvent', 'membershipGiftReceivedEvent') else 'message'
+            self._publish(ChatMessage(str(item.get('id', '')), 'youtube', clean(author.get('displayName', '')), clean(text), timestamp, badges=badges, author_id=clean(author.get('channelId', '')), avatar_url=validate_avatar_url(author.get('profileImageUrl', '')), roles=roles, event_type=event, system_text=clean(text) if event == 'subscription' else ''))
         if payload.get('offlineAt'):
             self._status('disconnected', 'YouTube live chat has ended.')
             raise StopConnection()
