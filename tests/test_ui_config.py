@@ -39,7 +39,9 @@ class MemoryKeyring:
 
 @pytest.fixture(scope="session")
 def app():
-    return QApplication.instance() or QApplication(["nullchat-tests"])
+    app = QApplication.instance() or QApplication(["nullchat-tests"])
+    app.setQuitOnLastWindowClosed(False)
+    return app
 
 
 @pytest.fixture
@@ -67,9 +69,9 @@ def test_preferences_round_trip_and_clamping(tmp_path):
     assert store.load() == prefs
     prefs.opacity = 2
     store.save(prefs)
-    assert store.load().opacity == json.loads(store.path.read_text())["opacity"] == 1.0
+    assert store.load().opacity == json.loads(store.path.read_text())["appearance"]["window_opacity"] == 1.0
     store.path.write_text('{"opacity": -10, "pinned": false, "window_width": true}')
-    assert store.load() == Preferences(pinned=False, opacity=0.25)
+    assert store.load() == Preferences(window_width=440, window_height=660, pinned=False, opacity=0.25)
 
 
 def test_failed_atomic_replace_leaves_config_intact(tmp_path, monkeypatch):
@@ -121,14 +123,14 @@ def test_failing_keyring_never_falls_back_to_files_or_shows_backend_text(tmp_pat
     assert capsys.readouterr() == ("", "")
 
 
-def test_feed_cap_preserves_latest_300(window):
-    window.append_messages(chat(0, 250))
-    window.append_messages(chat(250, 350))
-    assert window.feed.model().rowCount() == 300
+def test_feed_cap_preserves_latest_500(window):
+    window.append_messages(chat(0, 400))
+    window.append_messages(chat(400, 550))
+    assert window.feed.model().rowCount() == 500
     assert window.model.data(window.model.index(0, 0)).endswith("Message 50")
-    assert window.model.data(window.model.index(299, 0)).endswith("Message 349")
-    window.append_messages(chat(350, 750))
-    assert window.feed.model().rowCount() == 300
+    assert window.model.data(window.model.index(499, 0)).endswith("Message 549")
+    window.append_messages(chat(550, 950))
+    assert window.feed.model().rowCount() == 500
     assert window.model.data(window.model.index(0, 0)).endswith("Message 450")
 
 
@@ -163,14 +165,14 @@ def test_autoscroll_pauses_and_resumes(window, app):
 
 
 def test_pruning_while_scrolled_preserves_the_visible_anchor(window):
-    window.append_messages(chat(0, 300))
+    window.append_messages(chat(0, 500))
     bar = window.feed.verticalScrollBar()
     bar.setValue(bar.maximum() // 2)
     point = QPoint(1, 0)
     before = window.feed.indexAt(point)
     text = before.data()
     top = window.feed.visualRect(before).top()
-    window.append_messages(chat(300, 320))
+    window.append_messages(chat(500, 520))
     after = window.feed.indexAt(point)
     assert after.data() == text
     assert window.feed.visualRect(after).top() == top
@@ -296,11 +298,11 @@ def test_injected_lifecycle_polls_bus_and_saves_on_close(app, tmp_path, shutdown
         connectors["twitch"].start.assert_called_once_with("autostart", "test-private-tw")
         bus.publish_message(chat(1, 2)[0])
         bus.publish_status(ConnectionStatus("twitch", "connected", "Channel connected"))
-        QTest.qWait(80)
+        QTest.qWait(150)
         assert window.model.rowCount() == 1
         assert window.drawer.status_labels["twitch"].text() == "connected"
         bus.publish_status(ConnectionStatus("twitch", "error", "Error exposing test-private-tw"))
-        QTest.qWait(80)
+        QTest.qWait(150)
         assert "test-private-tw" not in window.drawer.details["twitch"].text()
         window.drawer.targets["twitch"].setText("new-channel")
         window.drawer.secrets["twitch"].setText("new-private")

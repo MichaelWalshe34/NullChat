@@ -9,6 +9,10 @@ from tempfile import NamedTemporaryFile
 
 from keyring.errors import PasswordDeleteError
 
+from core.settings_schema import (
+    FORBIDDEN_SECRET_KEYS, AppSettings, app_settings_from_dict, app_settings_to_dict,
+)
+
 
 def clamp_opacity(value: object) -> float:
     if type(value) not in (int, float) or (type(value) is float and math.isnan(value)):
@@ -48,27 +52,42 @@ class ConfigStore:
         self._keyring = keyring_module
         self._service = service_name
 
-    def load(self) -> Preferences:
+    def _read(self) -> dict:
         try:
             values = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return Preferences()
-        if not isinstance(values, dict):
-            return Preferences()
-        prefs = Preferences()
-        for field in fields(prefs):
-            name = field.name
-            value = values.get(name)
-            default = getattr(prefs, name)
-            if name == "opacity":
-                prefs.opacity = clamp_opacity(value)
-            elif type(value) is (int if default is None else type(default)):
-                setattr(prefs, name, value)
-        return prefs
+        except (OSError, ValueError, RecursionError):
+            return {}
+        return values if isinstance(values, dict) else {}
+
+    def load_settings(self) -> AppSettings:
+        try:
+            return app_settings_from_dict(self._read())
+        except (OverflowError, ValueError):
+            return AppSettings()
+
+    def load(self) -> Preferences:
+        settings = self.load_settings()
+        values = {f.name: getattr(settings, f.name) for f in fields(Preferences) if f.name not in ("pinned", "opacity")}
+        return Preferences(**values, pinned=settings.streamer.always_on_top, opacity=settings.appearance.window_opacity)
 
     def save(self, prefs: Preferences) -> None:
-        values = {field.name: getattr(prefs, field.name) for field in fields(Preferences)}
-        values["opacity"] = clamp_opacity(prefs.opacity)
+        settings = self.load_settings()
+        for field in fields(Preferences):
+            if field.name not in ("opacity", "pinned"):
+                setattr(settings, field.name, getattr(prefs, field.name))
+        settings.appearance.window_opacity = clamp_opacity(prefs.opacity)
+        settings.streamer.always_on_top = prefs.pinned
+        self.save_settings(settings)
+
+    def save_settings(self, settings: AppSettings) -> None:
+        def safe_keys(value):
+            if isinstance(value, dict):
+                return {k: safe_keys(v) for k, v in value.items() if k.casefold() not in FORBIDDEN_SECRET_KEYS}
+            if isinstance(value, list):
+                return [safe_keys(item) for item in value]
+            return value
+
+        values = safe_keys(app_settings_to_dict(settings))
         self.config_dir.mkdir(parents=True, exist_ok=True)
         temp_path = None
         try:

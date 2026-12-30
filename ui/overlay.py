@@ -1,34 +1,42 @@
 from __future__ import annotations
 
-import re
-from functools import lru_cache
+from collections import deque
+from dataclasses import asdict
+from datetime import datetime
+from html import unescape
+from math import ceil
+from time import monotonic
 
-from PySide6.QtCore import QAbstractListModel, QEvent, QModelIndex, QPoint, QRect, QSize, QSignalBlocker, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QGuiApplication, QTextCharFormat, QTextLayout, QTextOption
+from PySide6.QtCore import (
+    QAbstractListModel, QEvent, QModelIndex, QPoint, QPointF, QRect, QRectF, QSignalBlocker, QSize, Qt, QTimer, Signal,
+)
+from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPainterPath, QPen, QTextCharFormat, QTextFormat, QTextLayout, QTextOption
 from PySide6.QtWidgets import (
-    QAbstractItemView, QFrame, QHBoxLayout, QListView, QPushButton, QSlider, QStackedWidget,
-    QStyledItemDelegate, QVBoxLayout, QWidget,
+    QAbstractItemView, QFrame, QHBoxLayout, QLineEdit, QListView, QPushButton, QSlider,
+    QSizePolicy, QStackedWidget, QStyledItemDelegate, QVBoxLayout, QWidget,
 )
 
 from config.store import Preferences, clamp_opacity
-from core.models import ChatMessage, ConnectionStatus
+from core.models import ChatMessage, ConnectionStatus, SearchQuery, sanitize_hex_color, validate_emote_url
+from core.settings_schema import AppSettings, AppearanceSettings, app_settings_from_dict, resolve_theme_colors
+from ui.emote_pool import EmoteAssetPool
 from ui.settings import SettingsDrawer, plain_label
-from ui.theme import PLATFORM_COLOR, PLATFORM_LABEL, PLATFORM_NAME, STATUS_COLOR, STYLESHEET, TEXT
+from ui.theme import PLATFORM_LABEL, PLATFORM_NAME, STATUS_COLOR, build_stylesheet
+from ui.win32_tools import restore_window_to_screen, set_always_on_top
 
-MAX_ROWS = 300
-PAD = 6
 EDGE = Qt.Edge
 CURSOR = Qt.CursorShape
 
 
 def _prefix(platform: str) -> str:
-    return f"[{PLATFORM_LABEL[platform]}]  "
+    return f"[{PLATFORM_LABEL.get(platform, '?')}]  "
 
 
 class ChatFeedModel(QAbstractListModel):
-    def __init__(self, parent=None) -> None:
+    def __init__(self, parent=None, limit=500) -> None:
         super().__init__(parent)
         self.messages: list[ChatMessage] = []
+        self.limit = limit
 
     def rowCount(self, parent=QModelIndex()) -> int:
         return 0 if parent.isValid() else len(self.messages)
@@ -36,14 +44,19 @@ class ChatFeedModel(QAbstractListModel):
     def data(self, index, role=Qt.ItemDataRole.DisplayRole):
         if index.isValid() and role in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.AccessibleTextRole):
             row = self.messages[index.row()]
-            return f"{_prefix(row.platform)}{row.username}  {row.text}"
+            return f"{_prefix(row.platform)}{row.username}  {row.system_text or row.text}"
         return None
+
+    def replace(self, messages) -> None:
+        self.beginResetModel()
+        self.messages = list(messages)[-self.limit:]
+        self.endResetModel()
 
     def append(self, messages: list[ChatMessage]) -> int:
         if not messages:
             return 0
-        messages = messages[-MAX_ROWS:]
-        removed = max(0, len(self.messages) + len(messages) - MAX_ROWS)
+        messages = messages[-self.limit:]
+        removed = max(0, len(self.messages) + len(messages) - self.limit)
         if removed:
             self.beginRemoveRows(QModelIndex(), 0, removed - 1)
             del self.messages[:removed]
@@ -56,161 +69,393 @@ class ChatFeedModel(QAbstractListModel):
 
 
 class ChatDelegate(QStyledItemDelegate):
-    def __init__(self, view: QListView) -> None:
+    def __init__(self, view: QListView, pool: EmoteAssetPool | None = None) -> None:
         super().__init__(view)
-        self.view = view
-        self.font = QFont(view.font())
-        self.font.setPixelSize(13)
-        self.layout_for = lru_cache(maxsize=MAX_ROWS * 2)(self._layout)
+        self.view, self.pool = view, pool
+        self._layouts = {}
+        self._birth = {}
+        self._timer = QTimer(self)
+        self._timer.setInterval(33)
+        self._timer.timeout.connect(self._advance)
+        self.set_appearance(AppearanceSettings())
 
-    @staticmethod
-    def _span(start: int, length: int, color: str) -> QTextLayout.FormatRange:
-        span = QTextLayout.FormatRange()
-        span.start, span.length = start, length
-        fmt = QTextCharFormat()
-        fmt.setFontWeight(QFont.Weight.Bold)
-        fmt.setForeground(QColor(color))
-        span.format = fmt
-        return span
+    def set_appearance(self, appearance: AppearanceSettings) -> None:
+        self.appearance = appearance
+        self.colors = resolve_theme_colors(appearance)
+        self.font = QFont(appearance.font_family)
+        self.font.setPixelSize(appearance.font_size)
+        self.font.setWeight(QFont.Weight(appearance.font_weight))
+        self.line_height = QFontMetricsF(self.font).height() * appearance.line_height
+        self._layouts.clear()
+        if not appearance.animations_enabled:
+            self.pause()
+        self.view.doItemsLayout()
+        self.view.viewport().update()
 
-    def _layout(self, width: int, platform: str, username: str, text: str, color: str):
-        prefix = _prefix(platform)
-        tint = QColor(color) if re.fullmatch(r"#[0-9A-Fa-f]{6}", color) else QColor(TEXT)
-        if tint.lightness() < 130:
-            tint = tint.lighter(170)
-            if tint.lightness() < 130:
-                tint = QColor(TEXT)
-        # QTextLayout consumes literal text, never HTML or entities. Offsets are UTF-16.
-        layout = QTextLayout(f"{prefix}{username}  {text}", self.font)
-        layout.setFormats([
-            self._span(0, len(prefix), PLATFORM_COLOR[platform]),
-            self._span(len(prefix), len(username.encode("utf-16-le", "surrogatepass")) // 2, tint.name()),
-        ])
+    def animate(self, rows) -> None:
+        if self.appearance.animations_enabled and self.view.isVisible():
+            now = monotonic()
+            self._birth.update((id(row), now) for row in rows)
+            if not self._timer.isActive():
+                self._timer.start()
+
+    def _advance(self):
+        now = monotonic()
+        self._birth = {key: start for key, start in self._birth.items() if now - start < .19}
+        if not self._birth:
+            self._timer.stop()
+        self.view.viewport().update()
+
+    def pause(self):
+        self._timer.stop()
+        self._birth.clear()
+
+    def _row_layout(self, width, index):
+        layout, height, _ = self._row(index.model().messages[index.row()], width)
+        return layout, height
+
+    def _row(self, row, width):
+        key = id(row), width
+        cached = self._layouts.get(key)
+        if cached is not None:
+            return cached[0]
+        a, c = self.appearance, self.colors
+        parts, formats, emotes = [], [], []
+        length = 0
+
+        def add(text, tint=None, bold=False, emote=None):
+            nonlocal length
+            count = len(text.encode("utf-16-le", "surrogatepass")) // 2
+            if count and (tint or emote):
+                span = QTextLayout.FormatRange()
+                span.start, span.length = length, count
+                fmt = QTextCharFormat()
+                if tint:
+                    fmt.setForeground(QColor(tint))
+                if bold:
+                    fmt.setFontWeight(QFont.Weight.Bold)
+                if emote:
+                    emotes.append((length, emote))
+                    fmt.setProperty(QTextFormat.Property.FontPixelSize, a.emote_size)
+                    fmt.setForeground(QColor(0, 0, 0, 0))
+                span.format = fmt
+                formats.append(span)
+            parts.append(text)
+            length += count
+
+        event = row.event_type if row.event_type in ("subscription", "raid") else next(
+            (flag for flag in ("subscription", "raid") if flag in row.highlights), "")
+        if event:
+            add(("SUBSCRIPTION" if event == "subscription" else "RAID") + "  |  ",
+                getattr(c, f"highlight_{event}"), True)
+        if a.show_platform_badges:
+            add(_prefix(row.platform), getattr(c, row.platform, c.text_muted) if row.platform in PLATFORM_LABEL else c.text_muted, True)
+        if a.show_timestamps:
+            try:
+                add(datetime.fromtimestamp(row.timestamp).strftime("%H:%M ") + " ", c.text_muted)
+            except (OSError, OverflowError, ValueError):
+                pass
+        if a.show_usernames and row.username:
+            tint = sanitize_hex_color(row.color)
+            if a.theme_id == "high_contrast" or "username_default" in a.custom_colors or not tint or QColor(tint).lightness() < 130:
+                tint = c.username_default
+            add(row.username, tint, True)
+            if a.show_platform_badges and row.badges:
+                add("  " + " · ".join(row.badges[:4]), c.text_muted)
+            add("  ")
+        if row.system_text or not row.segments:
+            add(row.system_text or row.text)
+        else:
+            for part in row.segments:
+                emote = part.emote
+                if part.kind == "emote" and emote:
+                    if self.pool and self.pool.cache and validate_emote_url(emote.url):
+                        add("\u2003", emote=emote)
+                    else:
+                        add(emote.code or part.text)
+                else:
+                    add(part.text)
+        # Keep both raw tags and escaped text literal; no rich-text parser is involved.
+        layout = QTextLayout("".join(parts), self.font)
+        layout.setFormats(formats)
         options = QTextOption()
         options.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
         layout.setTextOption(options)
         layout.setCacheEnabled(True)
+        line_width = max(1, width - 2 * a.message_padding - 4 - self._avatar_offset(row))
         layout.beginLayout()
         height = 0
         while (line := layout.createLine()).isValid():
-            line.setLineWidth(max(1, width - 2 * PAD))
-            line.setPosition(QPoint(0, height))
-            height += round(line.height())
+            line.setLineWidth(line_width)
+            line.setPosition(QPointF(0, height))
+            height += max(line.height(), self.line_height)
         layout.endLayout()
-        return layout, height + 2 * PAD
+        if self._avatar_offset(row):
+            height = max(height, a.emote_size)
+        value = layout, ceil(height) + 2 * a.message_padding + a.message_spacing, emotes
+        if len(self._layouts) >= 1120:
+            self._layouts.pop(next(iter(self._layouts)))
+        self._layouts[key] = value, row  # Keep identity stable while cached.
+        return value
 
-    def _row_layout(self, width, index):
-        row = index.model().messages[index.row()]
-        return self.layout_for(width, row.platform, row.username, row.text, row.color)
+    def _avatar_offset(self, row):
+        return self.appearance.emote_size + 6 if self.appearance.show_avatars and row.username else 0
 
     def sizeHint(self, option, index) -> QSize:
         width = self.view.viewport().width()
         return QSize(width, self._row_layout(width, index)[1])
 
     def paint(self, painter, option, index) -> None:
-        rect = option.rect
-        if index.row() % 2 == 0:
-            painter.fillRect(rect, QColor(255, 255, 255, 9))
-        painter.setPen(QColor(TEXT))
-        self._row_layout(rect.width(), index)[0].draw(painter, rect.topLeft() + QPoint(PAD, PAD))
+        row = index.model().messages[index.row()]
+        a, c = self.appearance, self.colors
+        r = QRectF(option.rect).adjusted(1, 0, -2, -a.message_spacing)
+        fill = QColor(c.surface)
+        fill.setAlphaF(a.background_opacity)
+        flag = next((f for f in ("subscription", "raid", "mention", "question", "moderator")
+                     if f in row.highlights or f == row.event_type), "")
+        accent = QColor(getattr(c, f"highlight_{flag}", c.border))
+        banner = flag in ("subscription", "raid")
+        painter.save()
+        painter.setClipRect(option.rect)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        if id(row) in self._birth:
+            fraction = min(1, (monotonic() - self._birth[id(row)]) / .19)
+            painter.setOpacity(.24 + .76 * fraction)
+            painter.translate((1 - fraction) * 6, 0)
+        radius = a.corner_radius if a.message_style == "bubbles" or banner else 0
+        if radius or a.message_style == "bubbles" or banner:
+            if a.show_shadows:
+                shadow = QColor(c.shadow)
+                shadow.setAlphaF(a.background_opacity * .45)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(shadow)
+                painter.drawRoundedRect(r.translated(0, min(2, a.message_spacing)), radius, radius)
+            if banner:
+                fill = QColor(c.surface_alt)
+                fill.setAlphaF(a.background_opacity)
+            painter.setBrush(fill)
+            outline = QColor(c.border)
+            outline.setAlphaF(a.background_opacity)
+            painter.setPen(QPen(outline, 2 if a.theme_id == "high_contrast" else 1) if a.show_borders else Qt.PenStyle.NoPen)
+            painter.drawRoundedRect(r, radius, radius)
+        elif a.show_borders:
+            line_color = QColor(c.border)
+            line_color.setAlphaF(a.background_opacity)
+            painter.setPen(QPen(line_color, 2 if a.theme_id == "high_contrast" else 1))
+            painter.drawLine(r.bottomLeft(), r.bottomRight())
+        if flag:
+            painter.fillRect(QRectF(r.x() + 1, r.y() + 3, 3, max(1, r.height() - 6)), accent)
+        origin = r.topLeft() + QPointF(a.message_padding + 1, a.message_padding)
+        if self._avatar_offset(row):
+            circle = QRectF(origin, QSize(a.emote_size, a.emote_size))
+            path = QPainterPath()
+            path.addEllipse(circle)
+            painter.save()
+            painter.setClipPath(path, Qt.ClipOperation.IntersectClip)
+            avatar = self.pool.pixmap(row.avatar_url, avatar=True) if self.pool else None
+            if avatar is not None:
+                side = min(avatar.width(), avatar.height())
+                source = QRectF((avatar.width() - side) / 2, (avatar.height() - side) / 2, side, side)
+                painter.drawPixmap(circle, avatar, source)
+            else:
+                painter.fillRect(circle, QColor(c.surface_alt))
+                painter.setPen(QColor(c.accent_primary))
+                painter.setFont(self.font)
+                painter.drawText(circle, Qt.AlignmentFlag.AlignCenter, row.username[:1].upper())
+            painter.restore()
+            origin += QPointF(self._avatar_offset(row), 0)
+        painter.setPen(QColor(c.message_text))
+        layout, _, emotes = self._row(row, option.rect.width())
+        layout.draw(painter, origin)
+        for position, emote in emotes:
+            line = layout.lineForTextPosition(position)
+            x, _ = line.cursorToX(position)
+            end_x, _ = line.cursorToX(position + 1)
+            box = QRectF(origin.x() + min(x, end_x), origin.y() + line.y(), a.emote_size, a.emote_size)
+            frame = self.pool.pixmap(emote.url, animated=emote.animated)
+            if frame is not None:
+                size = frame.size().scaled(QSize(a.emote_size, a.emote_size), Qt.AspectRatioMode.KeepAspectRatio)
+                dest = QRectF(QPointF(), size)
+                dest.moveCenter(box.center())
+                painter.drawPixmap(dest, frame, QRectF(frame.rect()))
+            else:
+                painter.setFont(self.font)
+                painter.drawText(box, Qt.AlignmentFlag.AlignCenter, "☺")
+        painter.restore()
+
+
+def build_feed(parent, pool=None):
+    feed = QListView(parent)
+    feed.setAccessibleName("Read-only chat")
+    feed.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+    feed.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+    feed.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+    feed.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
+    feed.setResizeMode(QListView.ResizeMode.Adjust)
+    model = ChatFeedModel(feed)
+    delegate = ChatDelegate(feed, pool)
+    feed.setModel(model)
+    feed.setItemDelegate(delegate)
+    if pool is not None:
+        pool.asset_updated.connect(feed.viewport().update)
+    return feed, model, delegate
 
 
 class OverlayWindow(QWidget):
     closing = Signal()
+    shown = Signal()
+    pin_changed = Signal(bool)
+    click_through_requested = Signal(bool)
 
-    def __init__(self, prefs: Preferences | None = None, secrets: dict[str, str] | None = None) -> None:
+    def __init__(
+        self, prefs: AppSettings | Preferences | None = None, secrets: dict[str, str] | None = None,
+        *, pipeline=None, native_tools=False,
+    ) -> None:
         super().__init__(None, Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint)
-        prefs = prefs or Preferences()
+        self.settings = app_settings_from_dict(asdict(prefs)) if isinstance(prefs, Preferences) else prefs or AppSettings()
+        self.pipeline = pipeline
+        self._native_handle = 0
+        self._gesture = None
+        self._unread = 0
+        self._updating_scroll = False
+        self._history = deque(maxlen=1000)
+        self._statuses = {}
+        self._filter_active = False
         self.setWindowTitle("NullChat")
         self.setMinimumSize(334, 220)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setMouseTracking(True)
-        self.setStyleSheet(STYLESHEET)
-        self._gesture = None
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(5, 5, 5, 5)
-        shell = QFrame()
-        shell.setObjectName("shell")
+        self.shadow = QFrame(objectName="shadow")
+        outer.addWidget(self.shadow)
+        shadow_layout = QVBoxLayout(self.shadow)
+        shadow_layout.setContentsMargins(0, 0, 1, 2)
+        shell = QFrame(objectName="shell")
         shell.setCursor(CURSOR.ArrowCursor)
-        outer.addWidget(shell)
+        shadow_layout.addWidget(shell)
         body = QVBoxLayout(shell)
         body.setContentsMargins(5, 5, 5, 5)
         body.setSpacing(5)
 
-        self.header = QFrame()
-        self.header.setObjectName("header")
+        self.header = QFrame(objectName="header")
         self.header.installEventFilter(self)
-        toolbar = QHBoxLayout(self.header)
+        self.toolbar = toolbar = QHBoxLayout(self.header)
         toolbar.setContentsMargins(6, 4, 4, 4)
-        toolbar.setSpacing(4)
+        toolbar.setSpacing(3)
         brand = plain_label("NullChat", "brand")
+        brand.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Preferred)
         brand.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         toolbar.addWidget(brand)
-        toolbar.addSpacing(3)
-
         self.status_dots = {}
-        for platform in ("tiktok", "twitch", "youtube"):
-            dot = plain_label(f"•{PLATFORM_LABEL[platform]}")
-            dot.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-            self.status_dots[platform] = dot
+        for platform, tag in PLATFORM_LABEL.items():
+            dot = self.status_dots[platform] = plain_label(f"●{tag}")
+            dot.installEventFilter(self)
             toolbar.addWidget(dot)
         toolbar.addStretch(1)
 
-        self.pin_button = self._button("Pin", "Pin on Top", 30)
+        self.pin_button = self._button("Pin", "Pin on Top", 33)
         self.pin_button.setCheckable(True)
         self.pin_button.toggled.connect(self.set_pinned)
         toolbar.addWidget(self.pin_button)
 
         self.opacity_slider = QSlider(Qt.Orientation.Horizontal)
         self.opacity_slider.setAccessibleName("Window opacity")
-        self.opacity_slider.setFixedWidth(47)
+        self.opacity_slider.setFixedWidth(46)
         self.opacity_slider.setRange(25, 100)
         self.opacity_slider.valueChanged.connect(lambda value: self.set_opacity(value / 100))
         toolbar.addWidget(self.opacity_slider)
 
-        self.settings_button = self._button("⚙", "Settings", 24)
+        self.lock_button = self._button("◇", "Enable click-through", 23)
+        self.lock_button.setCheckable(True)
+        self.lock_button.toggled.connect(self.click_through_requested)
+        toolbar.addWidget(self.lock_button)
+        self.sidebar_button = self._button("☰", "Search, filters and navigation", 23)
+        self.sidebar_button.setCheckable(True)
+        toolbar.addWidget(self.sidebar_button)
+        self.settings_button = self._button("⚙", "Settings", 23)
         self.settings_button.setCheckable(True)
         toolbar.addWidget(self.settings_button)
-        minimize = self._button("−", "Minimize", 23)
-        minimize.clicked.connect(self.showMinimized)
-        toolbar.addWidget(minimize)
+        self.minimize = self._button("–", "Minimize", 23)
+        self.minimize.clicked.connect(self.showMinimized)
+        toolbar.addWidget(self.minimize)
         close = self._button("×", "Close", 23)
         close.setObjectName("close")
         close.clicked.connect(self.close)
         toolbar.addWidget(close)
         body.addWidget(self.header)
 
+        self.sidebar = QFrame(objectName="sidebar")
+        sidebar_layout = QVBoxLayout(self.sidebar)
+        sidebar_layout.setContentsMargins(6, 4, 6, 4)
+        self.nav_buttons = {}
+        for labels in ((("Chat", -1), ("Connections", 0), ("Appearance", 1)),
+                       (("Emotes && Filters", 2), ("Streamer Tools", 3), ("Presets", 4))):
+            navigation = QHBoxLayout()
+            navigation.setSpacing(3)
+            for label, page in labels:
+                button = self.nav_buttons[page] = QPushButton(label)
+                button.clicked.connect(lambda _, i=page: self.open_page(i))
+                navigation.addWidget(button)
+            sidebar_layout.addLayout(navigation)
+        tools = QHBoxLayout()
+        tools.setSpacing(3)
+        self.search = QLineEdit(placeholderText="Search recent chat")
+        self.search.setAccessibleName("Search recent chat")
+        self.search.setMinimumWidth(0)
+        self.search.setMaxLength(200)
+        tools.addWidget(self.search, 1)
+        self.platform_pills = {}
+        for platform, tag in PLATFORM_LABEL.items():
+            button = self.platform_pills[platform] = QPushButton(tag)
+            button.setAccessibleName(f"Show {PLATFORM_NAME[platform]} messages")
+            button.setCheckable(True)
+            button.setChecked(True)
+            button.clicked.connect(self._apply_filter)
+            tools.addWidget(button)
+        sidebar_layout.addLayout(tools)
+        body.addWidget(self.sidebar)
+        self.sidebar_button.toggled.connect(self._toggle_sidebar)
+
         self.pages = QStackedWidget()
         feed_page = QWidget()
-        feed_page.setAccessibleName("Live chat")
         feed_layout = QVBoxLayout(feed_page)
         feed_layout.setContentsMargins(3, 1, 3, 3)
-        self.feed = QListView()
-        self.feed.setAccessibleName("Read-only live chat")
-        self.feed.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
-        self.feed.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
-        self.feed.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.feed.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
-        self.feed.setResizeMode(QListView.ResizeMode.Adjust)
-        self.model = ChatFeedModel(self.feed)
-        self.feed.setModel(self.model)
-        self.feed.setItemDelegate(ChatDelegate(self.feed))
+        self.pool = EmoteAssetPool(pipeline.emote_cache if pipeline is not None else None, self)
+        self.feed, self.model, self.delegate = build_feed(feed_page, self.pool)
         self.empty = plain_label("Waiting for live chat…\nOpen Settings to connect a platform.", "empty")
         self.empty.setWordWrap(True)
         self.empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
         feed_layout.addWidget(self.empty, 1)
         feed_layout.addWidget(self.feed, 1)
         self.feed.hide()
+        self.jump_button = QPushButton("Jump to newest", self.feed.viewport(), objectName="primary")
+        self.jump_button.clicked.connect(self.jump_to_newest)
+        self.jump_button.hide()
+        self.feed.viewport().installEventFilter(self)
+        self.feed.verticalScrollBar().valueChanged.connect(self._scroll_changed)
         self.pages.addWidget(feed_page)
-        self.drawer = SettingsDrawer(prefs, secrets or {})
+        self.drawer = SettingsDrawer(self.settings, secrets or {})
         self.pages.addWidget(self.drawer)
-        self.settings_button.toggled.connect(lambda opened: self.pages.setCurrentIndex(int(opened)))
+        self.settings_button.toggled.connect(self._toggle_settings)
         body.addWidget(self.pages, 1)
+        self._search_timer = QTimer(self)
+        self._search_timer.setInterval(120)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.timeout.connect(self._apply_filter)
+        self.search.textChanged.connect(lambda: self._search_timer.start())
+        self._countdown = QTimer(self)
+        self._countdown.setInterval(500)
+        self._countdown.timeout.connect(self._update_statuses)
 
-        self.restore_geometry(prefs)
-        self.set_pinned(prefs.pinned)
-        self.set_opacity(prefs.opacity)
+        restore_window_to_screen(self, self.settings)
+        self.apply_appearance()
+        if native_tools:
+            with QSignalBlocker(self.pin_button):
+                self.pin_button.setChecked(self.settings.streamer.always_on_top)
+        else:
+            self.set_pinned(self.settings.streamer.always_on_top)
         for platform in self.status_dots:
             self.set_status(ConnectionStatus(platform, "disconnected"))
 
@@ -222,96 +467,245 @@ class OverlayWindow(QWidget):
         button.setToolTip(label)
         return button
 
-    def restore_geometry(self, prefs: Preferences) -> None:
-        x, y = prefs.window_x, prefs.window_y
-        screen = QGuiApplication.primaryScreen()
-        if x is not None and y is not None:
-            for candidate in QGuiApplication.screens():
-                area = candidate.availableGeometry()
-                if area.left() <= x <= area.right() and area.top() <= y <= area.bottom():
-                    screen = candidate
-                    break
-        area = screen.availableGeometry()
-        self.resize(
-            max(self.minimumWidth(), min(prefs.window_width, area.width())),
-            max(self.minimumHeight(), min(prefs.window_height, area.height())),
-        )
-        self.move(
-            max(area.left(), min(x if x is not None else area.right() - self.width() - 14,
-                                 area.right() - self.width() + 1)),
-            max(area.top(), min(y if y is not None else area.top() + 40,
-                                area.bottom() - self.height() + 1)),
-        )
+    def _toggle_sidebar(self, opened):
+        self.settings.appearance.show_sidebar = opened
+        self.sidebar.setVisible(opened and not self.settings.appearance.minimal_header)
 
-    def save_geometry(self, prefs: Preferences) -> None:
+    def _toggle_settings(self, opened):
+        self.pages.setCurrentIndex(int(opened))
+        self._sync_asset_playback()
+
+    def open_page(self, index):
+        if index >= 0:
+            self.drawer.tabs.setCurrentIndex(index)
+        self.settings_button.setChecked(index >= 0)
+
+    def apply_appearance(self):
+        a = self.settings.appearance
+        bottom = self._near_bottom()
+        bar = self.feed.verticalScrollBar()
+        value = bar.value()
+        self.setStyleSheet(build_stylesheet(a))
+        self.set_opacity(a.window_opacity, sync_drawer=False)
+        self.pool.set_animations_enabled(a.animations_enabled)
+        self.delegate.set_appearance(a)
+        if a.max_visible_messages != self.model.limit:
+            self.model.limit = a.max_visible_messages
+            self._apply_filter()
+        self.toolbar.setContentsMargins(6, 1 if a.minimal_header else 4, 4, 1 if a.minimal_header else 4)
+        for dot in self.status_dots.values():
+            dot.setVisible(a.show_header_status and not a.minimal_header)
+        self.opacity_slider.setVisible(a.show_header_opacity and not a.minimal_header)
+        for control in (self.minimize, self.lock_button, self.sidebar_button):
+            control.setVisible(not a.minimal_header)
+        with QSignalBlocker(self.sidebar_button):
+            self.sidebar_button.setChecked(a.show_sidebar)
+        self.sidebar.setVisible(a.show_sidebar and not a.minimal_header)
+        if bottom:
+            self.feed.scrollToBottom()
+        else:
+            bar.setValue(value)
+
+    def save_geometry(self, prefs: AppSettings) -> None:
         geometry = self.normalGeometry() if self.isMinimized() else self.geometry()
         if geometry.isValid():
             prefs.window_x, prefs.window_y, prefs.window_width, prefs.window_height = geometry.getRect()
-        prefs.pinned = self.pin_button.isChecked()
-        prefs.opacity = self._opacity
+        screen = self.screen()
+        if screen is not None and not self.isMinimized():
+            prefs.screen_name, prefs.dpi_scale = screen.name(), screen.devicePixelRatio()
 
-    def set_opacity(self, value: float) -> None:
-        self._opacity = clamp_opacity(value)
-        self.setWindowOpacity(self._opacity)
+    def set_opacity(self, value: float, *, sync_drawer=True) -> None:
+        actual = clamp_opacity(value)
+        self.settings.appearance.window_opacity = actual
+        self.setWindowOpacity(actual)
         with QSignalBlocker(self.opacity_slider):
-            self.opacity_slider.setValue(round(100 * self._opacity))
-        self.opacity_slider.setToolTip(f"Opacity: {self.opacity_slider.value()}%")
+            self.opacity_slider.setValue(round(100 * actual))
+        self.opacity_slider.setToolTip(f"Window opacity: {self.opacity_slider.value()}%")
+        if sync_drawer:
+            self.drawer.sync_appearance()
+
+    def use_native_handle(self, hwnd):
+        self._native_handle = hwnd
 
     def set_pinned(self, pinned: bool) -> None:
+        if self._native_handle:
+            ok, detail = set_always_on_top(self._native_handle, pinned)
+            self.drawer.stream_status["always_on_top"].setText(detail)
+            if not ok:
+                pinned = self.settings.streamer.always_on_top
+        else:
+            flag = Qt.WindowType.WindowStaysOnTopHint
+            if bool(self.windowFlags() & flag) != pinned:
+                bar = self.feed.verticalScrollBar()
+                value, at_bottom = bar.value(), self._near_bottom()
+                visible, geometry = self.isVisible(), self.geometry()
+                self.setWindowFlag(flag, pinned)
+                self.setGeometry(geometry)
+                if visible:
+                    self.show()
+                    self.feed.doItemsLayout()
+                    if at_bottom:
+                        self.feed.scrollToBottom()
+                    else:
+                        bar.setValue(value)
+        self.settings.streamer.always_on_top = pinned
         with QSignalBlocker(self.pin_button):
             self.pin_button.setChecked(pinned)
-        flag = Qt.WindowType.WindowStaysOnTopHint
-        if bool(self.windowFlags() & flag) == pinned:
-            return
-        bar = self.feed.verticalScrollBar()
-        value, at_bottom = bar.value(), self._near_bottom()
-        visible, geometry = self.isVisible(), self.geometry()
-        self.setWindowFlag(flag, pinned)
-        self.setGeometry(geometry)
-        if visible:
-            self.show()
-            self.feed.doItemsLayout()
-            if at_bottom:
-                self.feed.scrollToBottom()
-            else:
-                bar.setValue(value)
+        self.pin_changed.emit(pinned)
+
+    def set_lock_indicator(self, locked):
+        with QSignalBlocker(self.lock_button):
+            self.lock_button.setChecked(locked)
+        self.lock_button.setText("◆" if locked else "◇")
+        text = (f"Click-through active · unlock with {self.settings.streamer.click_through_hotkey}"
+                if locked else "Enable click-through")
+        self.lock_button.setToolTip(text)
+        self.lock_button.setAccessibleName(text)
 
     def _near_bottom(self) -> bool:
         bar = self.feed.verticalScrollBar()
         return bar.maximum() - bar.value() <= 8
 
+    def _place_jump(self):
+        self.jump_button.adjustSize()
+        viewport = self.feed.viewport()
+        self.jump_button.move(max(0, (viewport.width() - self.jump_button.width()) // 2),
+                              max(0, viewport.height() - self.jump_button.height() - 8))
+
+    def _scroll_changed(self):
+        if not self._updating_scroll and self._near_bottom():
+            self._unread = 0
+            self.jump_button.hide()
+
+    def jump_to_newest(self):
+        self.feed.scrollToBottom()
+        self._unread = 0
+        self.jump_button.hide()
+
+    def _matches(self, row):
+        if row.platform not in self.platform_pills or not self.platform_pills[row.platform].isChecked():
+            return False
+        query = self.search.text().strip().casefold()
+        return not query or any(query in text.casefold() or query in unescape(text).casefold()
+                                for text in (row.username, row.text, row.system_text, row.channel))
+
+    def _apply_filter(self):
+        search = self.search.text().strip()
+        platforms = {p for p, pill in self.platform_pills.items() if pill.isChecked()}
+        self._filter_active = bool(search or len(platforms) != len(self.platform_pills))
+        if self.pipeline is not None and search and platforms:
+            rows = self.pipeline.search_recent(SearchQuery(text=search, platforms=platforms, limit=self.model.limit))
+        else:
+            rows = [row for row in self._history if self._matches(row)]
+        self.model.replace(rows)
+        self._feed_visibility()
+        self.jump_to_newest()
+
+    def _feed_visibility(self):
+        show = bool(self.model.messages)
+        if self._filter_active:
+            self.empty.setText("No matching messages.")
+        elif self.empty.text() == "No matching messages.":
+            self.empty.setText("Waiting for live chat…\nOpen Settings to connect a platform.")
+        self.empty.setVisible(not show)
+        self.feed.setVisible(show)
+
     def append_messages(self, messages: list[ChatMessage]) -> None:
         if not messages:
+            return
+        self._history.extend(messages)
+        seen = [row for row in messages if self._matches(row)] if self._filter_active else messages
+        if not seen:
             return
         at_bottom = self._near_bottom()
         anchor = self.feed.indexAt(QPoint(1, 0))
         anchor_row = anchor.row()
         offset = -self.feed.visualRect(anchor).top() if anchor.isValid() else 0
-        removed = self.model.append(messages)
-        if not self.empty.isHidden():
-            self.empty.hide()
-            self.feed.show()
-        self.feed.doItemsLayout()
-        if at_bottom:
-            self.feed.scrollToBottom()
-        elif removed and anchor_row >= 0:
-            if anchor_row < removed:
-                self.feed.scrollToTop()
+        self._updating_scroll = True
+        try:
+            removed = self.model.append(seen)
+            self._feed_visibility()
+            self.feed.doItemsLayout()
+            if at_bottom:
+                self.jump_to_newest()
+                self.delegate.animate(seen[-20:])
             else:
-                self.feed.scrollTo(self.model.index(anchor_row - removed), QAbstractItemView.ScrollHint.PositionAtTop)
-                bar = self.feed.verticalScrollBar()
-                bar.setValue(bar.value() + offset)
+                if removed and anchor_row >= 0:
+                    if anchor_row < removed:
+                        self.feed.scrollToTop()
+                    else:
+                        self.feed.scrollTo(self.model.index(anchor_row - removed), QAbstractItemView.ScrollHint.PositionAtTop)
+                        bar = self.feed.verticalScrollBar()
+                        bar.setValue(bar.value() + offset)
+                self._unread += len(seen)
+                self.jump_button.setText(f"Jump to newest ({self._unread})")
+                self._place_jump()
+                self.jump_button.show()
+        finally:
+            self._updating_scroll = False
 
     def set_status(self, status: ConnectionStatus) -> None:
         if status.platform not in self.status_dots:
             return
-        dot = self.status_dots[status.platform]
-        color = STATUS_COLOR[status.state]
-        dot.setStyleSheet(f"color: {color}; font-size: 10px; font-weight: 700;")
-        description = f"{PLATFORM_NAME[status.platform]}: {status.state}"
-        dot.setAccessibleName(description)
-        dot.setToolTip(description)
-        self.drawer.set_status(status)
+        self._statuses[status.platform] = status, monotonic()
+        self._update_statuses()
+
+    def _update_statuses(self):
+        now = monotonic()
+        ticking = False
+        for status, started in self._statuses.values():
+            retry = max(0, ceil(status.retry_in_seconds - (now - started)))
+            ticking |= retry > 0
+            dot = self.status_dots[status.platform]
+            color = STATUS_COLOR[status.state]
+            dot.setStyleSheet(f"color: {color}; font-size: 10px; font-weight: 700;")
+            description = f"{PLATFORM_NAME[status.platform]}: {status.state}"
+            dot.setAccessibleName(description)
+            # Only controlled tokens enter Qt's auto-formatted tooltip.
+            detail = description
+            if status.rate_limited:
+                detail += " · Rate limited"
+            if retry:
+                detail += f" · Retrying in {retry}s"
+            dot.setToolTip(detail)
+            self.drawer.set_status(status, retry)
+        if ticking and self.isVisible() and not self.isMinimized():
+            if not self._countdown.isActive():
+                self._countdown.start()
+        else:
+            self._countdown.stop()
+
+    def _sync_asset_playback(self):
+        if self.isVisible() and not self.isMinimized() and self.pages.currentIndex() == 0:
+            self.pool.resume_all()
+        else:
+            self.pool.pause_all()
+            self.delegate.pause()
+
+    def resizeEvent(self, event):
+        compact = event.size().width() < 380
+        for platform, dot in self.status_dots.items():
+            dot.setText("●" if compact else f"●{PLATFORM_LABEL[platform]}")
+        self.opacity_slider.setFixedWidth(27 if compact else 46)
+        super().resizeEvent(event)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.shown.emit()
+        self._sync_asset_playback()
+        self._update_statuses()
+
+    def hideEvent(self, event):
+        self.pool.pause_all()
+        self.delegate.pause()
+        self._countdown.stop()
+        super().hideEvent(event)
+
+    def changeEvent(self, event):
+        if event.type() == QEvent.Type.WindowStateChange:
+            self._sync_asset_playback()
+            self._update_statuses()
+        super().changeEvent(event)
 
     def _edges(self, point: QPoint) -> Qt.Edge:
         x, y = point.x(), point.y()
@@ -373,11 +767,18 @@ class OverlayWindow(QWidget):
         super().mouseReleaseEvent(event)
 
     def closeEvent(self, event) -> None:
+        self._search_timer.stop()
+        self._countdown.stop()
+        self.delegate.pause()
+        self.pool.shutdown()
         self.closing.emit()
         super().closeEvent(event)
 
     def eventFilter(self, watched, event) -> bool:
-        if watched is self.header:
+        if hasattr(self, 'feed') and watched is self.feed.viewport() and event.type() == QEvent.Type.Resize:
+            if hasattr(self, 'jump_button'):
+                self._place_jump()
+        if watched is self.header or watched in self.status_dots.values():
             if event.type() == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
                 if not self.windowHandle().startSystemMove():
                     self._gesture = EDGE(0), event.globalPosition().toPoint(), self.geometry()
