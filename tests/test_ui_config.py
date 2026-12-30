@@ -142,7 +142,7 @@ def test_usernames_and_messages_remain_literal_in_the_delegate(window):
     delegate = window.feed.itemDelegate()
     assert isinstance(delegate, ChatDelegate)
     layout, _ = delegate._row_layout(window.feed.viewport().width(), index)
-    assert layout.text() == window.model.data(index) == f"[YT]  {username}  {payload}"
+    assert layout.text() == window.model.data(index) == f"[YT]  {username}  <img src=x onerror=alert(1)><b>hi</b> <ok>"
     user_span = layout.formats()[1]
     assert user_span.length == len(username) + 1  # Qt counts the emoji as two UTF-16 units.
     assert user_span.format.foreground().color().isValid()

@@ -134,13 +134,18 @@ class GlobalHotkeyManager(QAbstractNativeEventFilter):
         return action_id in self._registrations
 
     def nativeEventFilter(self, event_type, message):
-        if event_type in (b"windows_generic_MSG", b"windows_dispatcher_MSG") and message:
-            info = wintypes.MSG.from_address(int(message))
-            if info.message == WM_HOTKEY and info.hWnd == self.hwnd:
-                for action_id, (slot, _) in self._registrations.items():
-                    if slot == info.wParam:
-                        self.hotkey_triggered.emit(action_id)
-                        return True, 0
+        if bytes(event_type) not in (b"windows_generic_MSG", b"windows_dispatcher_MSG") or message is None:
+            return False, 0
+        # Shiboken VoidPtr can be false even when its address is nonzero.
+        addr = int(message)
+        if not addr:
+            return False, 0
+        info = wintypes.MSG.from_address(addr)
+        if info.message == WM_HOTKEY and info.hWnd == self.hwnd:
+            for action_id, (slot, _) in self._registrations.items():
+                if slot == info.wParam:
+                    self.hotkey_triggered.emit(action_id)
+                    return True, 0
         return False, 0
 
     def unregister_all(self) -> None:

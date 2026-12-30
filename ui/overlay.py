@@ -44,7 +44,7 @@ class ChatFeedModel(QAbstractListModel):
     def data(self, index, role=Qt.ItemDataRole.DisplayRole):
         if index.isValid() and role in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.AccessibleTextRole):
             row = self.messages[index.row()]
-            return f"{_prefix(row.platform)}{row.username}  {row.system_text or row.text}"
+            return f"{_prefix(row.platform)}{unescape(row.username)}  {unescape(row.system_text or row.text)}"
         return None
 
     def replace(self, messages) -> None:
@@ -125,6 +125,8 @@ class ChatDelegate(QStyledItemDelegate):
 
         def add(text, tint=None, bold=False, emote=None):
             nonlocal length
+            # Decode transit escaping only for the literal QTextLayout sink, before measuring spans.
+            text = unescape(text)
             count = len(text.encode("utf-16-le", "surrogatepass")) // 2
             if count and (tint or emote):
                 span = QTextLayout.FormatRange()
@@ -175,7 +177,6 @@ class ChatDelegate(QStyledItemDelegate):
                         add(emote.code or part.text)
                 else:
                     add(part.text)
-        # Keep both raw tags and escaped text literal; no rich-text parser is involved.
         layout = QTextLayout("".join(parts), self.font)
         layout.setFormats(formats)
         options = QTextOption()
@@ -261,7 +262,7 @@ class ChatDelegate(QStyledItemDelegate):
                 painter.fillRect(circle, QColor(c.surface_alt))
                 painter.setPen(QColor(c.accent_primary))
                 painter.setFont(self.font)
-                painter.drawText(circle, Qt.AlignmentFlag.AlignCenter, row.username[:1].upper())
+                painter.drawText(circle, Qt.AlignmentFlag.AlignCenter, unescape(row.username)[:1].upper())
             painter.restore()
             origin += QPointF(self._avatar_offset(row), 0)
         painter.setPen(QColor(c.message_text))
