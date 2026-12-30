@@ -707,6 +707,11 @@ class OverlayWindow(QWidget):
         super().hideEvent(event)
 
     def changeEvent(self, event):
+        if self.settings.streamer.click_through and (
+            event.type() == QEvent.Type.ActivationChange and self.isActiveWindow()
+            or event.type() == QEvent.Type.WindowStateChange and self.isMinimized()
+        ):
+            self.click_through_requested.emit(False)
         if event.type() == QEvent.Type.WindowStateChange:
             self._sync_asset_playback()
             self._update_statuses()

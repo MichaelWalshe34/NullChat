@@ -9,7 +9,7 @@ import pytest
 from PySide6.QtCore import QCoreApplication, QEvent, QPoint, QRect, QThread, Qt
 from PySide6.QtGui import QGuiApplication, QMovie
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QMessageBox, QStyle, QStyleOptionSpinBox
+from PySide6.QtWidgets import QMessageBox, QStyle, QStyleOptionSpinBox, QWidget
 
 from test_ui_config import MemoryKeyring, app, chat, window
 from config.store import ConfigStore
@@ -389,8 +389,37 @@ def test_native_hotkeys_unlock_and_toggle_overlay_visibility(app, tmp_path):
             overlay.tray.contextMenu().actions()[0].trigger()
             assert not overlay.settings.streamer.click_through
             assert not style(hwnd, win32_tools.GWL_EXSTYLE) & win32_tools.WS_EX_TRANSPARENT
+        overlay.lock_button.click()
+        assert overlay.settings.streamer.click_through
+        overlay.showMinimized()
+        app.processEvents()
+        assert not overlay.settings.streamer.click_through
+        assert not style(hwnd, win32_tools.GWL_EXSTYLE) & win32_tools.WS_EX_TRANSPARENT
+        overlay.showNormal()
+        other = QWidget()
+        other.show()
+        other.activateWindow()
+        QTest.qWait(100)
+        assert other.isActiveWindow()
+        overlay.lock_button.click()
+        assert overlay.settings.streamer.click_through
+        overlay.activateWindow()
+        QTest.qWait(100)
+        assert overlay.isActiveWindow()
+        assert not overlay.settings.streamer.click_through
+        assert not style(hwnd, win32_tools.GWL_EXSTYLE) & win32_tools.WS_EX_TRANSPARENT
+        other.close()
     finally:
         overlay.close()
+
+
+def test_activating_locked_overlay_requests_unlock(window, monkeypatch):
+    requested = []
+    window.click_through_requested.connect(requested.append)
+    window.settings.streamer.click_through = True
+    monkeypatch.setattr(window, "isActiveWindow", lambda: True)
+    window.changeEvent(QEvent(QEvent.Type.ActivationChange))
+    assert requested == [False]
 
 
 def test_multi_monitor_clamping(window, monkeypatch):

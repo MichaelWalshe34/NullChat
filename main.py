@@ -312,7 +312,7 @@ def main(argv: list[str] | None = None) -> int:
     app = QApplication(sys.argv if argv is None else argv)
     app.setApplicationName("NullChat")
     app.setApplicationDisplayName("NullChat")
-    app.setApplicationVersion("0.2.1")
+    app.setApplicationVersion("0.2.2")
     window = build_overlay(app)
     window.show()
     return app.exec()
