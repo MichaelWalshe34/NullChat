@@ -1,14 +1,22 @@
 from pathlib import Path
+from pkgutil import iter_modules
 
-from PyInstaller.utils.hooks import copy_metadata
+from PyInstaller.utils.hooks import collect_submodules, copy_metadata, is_module_or_submodule
+from PySide6 import __path__ as qt_package
+from PySide6.QtCore import QLibraryInfo
 
-connector_imports = [
-    "connectors", "connectors.twitch", "connectors.youtube", "connectors.tiktok",
-] if (Path(SPECPATH) / "connectors").is_dir() else []
+local_packages = ("core", "connectors", "ui", "config")
+package_imports = [module for package in local_packages if (Path(SPECPATH) / package).is_dir()
+                   for module in collect_submodules(package)]
+imageformats = Path(QLibraryInfo.path(QLibraryInfo.LibraryPath.PluginsPath)) / "imageformats"
+image_plugins = [(str(imageformats / f"{plugin}.dll"), "PySide6/plugins/imageformats")
+                 for plugin in ("qgif", "qwebp", "qjpeg", "qico", "qsvg")
+                 if (imageformats / f"{plugin}.dll").is_file()]
 
 analysis = Analysis(
     ["main.py"],
     datas=copy_metadata("keyring"),
+    binaries=image_plugins,
     hiddenimports=[
         "keyring.backends.Windows",
         "win32ctypes",
@@ -19,29 +27,11 @@ analysis = Analysis(
         "TikTokLive",
         "websockets",
         "httpx",
-    ] + connector_imports,
-    excludes=[
-        "PySide6.QtWebEngine",
-        "PySide6.QtWebEngineCore",
-        "PySide6.QtWebEngineWidgets",
-        "PySide6.Qt3DCore",
-        "PySide6.Qt3DRender",
-        "PySide6.Qt3DInput",
-        "PySide6.Qt3DLogic",
-        "PySide6.Qt3DExtras",
-        "PySide6.QtMultimedia",
-        "PySide6.QtMultimediaWidgets",
-        "PySide6.QtQuick",
-        "PySide6.QtQuickWidgets",
-        "PySide6.QtQml",
-        "PySide6.QtPdf",
-        "PySide6.QtPdfWidgets",
-        "PySide6.QtSql",
-        "PySide6.QtBluetooth",
-        "PySide6.QtCharts",
-        "PySide6.QtDataVisualization",
-        "tkinter",
-    ],
+    ] + package_imports + collect_submodules("win32ctypes", filter=lambda name: not is_module_or_submodule(name, "win32ctypes.tests")),
+    excludes=["tkinter"] + [f"PySide6.{mod.name}" for mod in iter_modules(qt_package) if mod.name.startswith((
+        "QtWebEngine", "Qt3D", "QtMultimedia", "QtQuick", "QtQml", "QtPdf", "QtSql", "QtBluetooth",
+        "QtCharts", "QtDataVisualization",
+    ))],
 )
 pyz = PYZ(analysis.pure)
 exe = EXE(
