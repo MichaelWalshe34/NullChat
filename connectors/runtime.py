@@ -1,5 +1,6 @@
 ﻿import asyncio
 import threading
+import time
 from concurrent.futures import TimeoutError as FutureTimeout
 
 from core.models import BaseConnector, ConnectionStatus
@@ -92,9 +93,17 @@ _runtime = AsyncRuntime()
 
 
 class ManagedConnector(BaseConnector):
+    _tick_interval = 1.0
     def __init__(self, bus):
         super().__init__(bus)
         self._control = threading.RLock()
+        self._pipeline = None
+
+    def _publish(self, message):
+        if self._pipeline is not None:
+            message = self._pipeline.process_message(message)
+        if message is not None:
+            self._bus.publish_message(message)
 
     @property
     def status(self):
@@ -126,9 +135,14 @@ class ManagedConnector(BaseConnector):
                 return
             except Exception as exc:
                 delay = max(backoff(attempt), getattr(exc, 'delay', 0))
-                self._status('error', self._safe_error(exc))
                 attempt += 1
-                await asyncio.sleep(delay)
+                deadline = time.monotonic() + delay
+                while True:
+                    remaining = max(0.0, deadline - time.monotonic())
+                    self._bus.publish_status(ConnectionStatus(self.platform, 'error', self._safe_error(exc), remaining, getattr(exc, 'delay', 0) > 0, attempt, time.time()))
+                    if remaining <= 0:
+                        break
+                    await asyncio.sleep(min(max(0.001, self._tick_interval), remaining))
 
     def _safe_error(self, exc):
         return str(exc) if isinstance(exc, RetryError) else 'Connection failed; retrying.'

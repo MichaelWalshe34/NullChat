@@ -4,7 +4,8 @@ from urllib.parse import urlparse
 
 from TikTokLive import TikTokLiveClient
 from TikTokLive.events import CommentEvent, ConnectEvent, DisconnectEvent, LiveEndEvent
-from core.models import ChatMessage
+import TikTokLive.events as tiktok_events
+from core.models import ChatMessage, validate_avatar_url
 from connectors.backoff import cooldown
 from connectors.runtime import ManagedConnector, RetryError
 from connectors.sanitize import clean
@@ -15,6 +16,23 @@ def username(value):
     if '://' in value:
         value = urlparse(value).path.strip('/').split('/')[0]
     return value.lstrip('@')
+
+
+def _avatar(user):
+    for field in ('avatar_thumb', 'profile_picture'):
+        value = getattr(user, field, None)
+        urls = value if isinstance(value, (list, tuple)) else getattr(value, 'url_list', [])
+        if isinstance(value, str):
+            urls = [value]
+        for url in urls or []:
+            valid = validate_avatar_url(url)
+            if valid:
+                return valid
+    return ''
+
+
+def _roles(user):
+    return [role for field, role in (('is_moderator', 'moderator'), ('is_subscriber', 'subscriber'), ('is_broadcaster', 'broadcaster')) if getattr(user, field, False)]
 
 
 class TikTokConnector(ManagedConnector):
@@ -39,7 +57,19 @@ class TikTokConnector(ManagedConnector):
             mid = getattr(common, 'msg_id', '')
             if not mid:
                 mid = hashlib.sha256(f'{who}\0{text}\0{getattr(common, "create_time", "")}'.encode()).hexdigest()
-            self._bus.publish_message(ChatMessage(str(mid), 'tiktok', clean(who), clean(text), time.time()))
+            self._publish(ChatMessage(str(mid), 'tiktok', clean(who), clean(text), time.time(), author_id=clean(getattr(user, 'unique_id', '')), avatar_url=_avatar(user), roles=_roles(user), channel=clean(name)))
+
+        async def subscription(event):
+            user = getattr(event, 'user', None)
+            who = getattr(user, 'nickname', '') or getattr(user, 'unique_id', '')
+            text = clean(getattr(event, 'description', '') or 'Subscribed')
+            common = getattr(event, 'common', None)
+            self._publish(ChatMessage(clean(getattr(common, 'msg_id', '')), 'tiktok', clean(who), '', time.time(), event_type='subscription', system_text=text, author_id=clean(getattr(user, 'unique_id', '')), avatar_url=_avatar(user), roles=_roles(user), channel=clean(name)))
+
+        for event_name in ('SubNotifyEvent', 'SuperFanEvent', 'SuperFanJoinEvent'):
+            event_class = getattr(tiktok_events, event_name, None)
+            if event_class is not None:
+                client.on(event_class)(subscription)
 
         @client.on(ConnectEvent)
         async def connected(event):

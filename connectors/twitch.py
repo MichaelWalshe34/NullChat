@@ -8,6 +8,7 @@ import websockets
 from core.models import ChatMessage
 from connectors.runtime import ManagedConnector, RetryError
 from connectors.sanitize import clean, color
+from connectors.emotes import parse_twitch_emotes
 
 
 def channel_name(value):
@@ -95,15 +96,30 @@ class TwitchConnector(ManagedConnector):
                 raise
 
     def _message(self, line):
-        if ' PRIVMSG ' not in line or ' :' not in line:
-            return
         tagpart, _, rest = line.partition(' ')
         tags = dict(item.split('=', 1) for item in tagpart[1:].split(';') if '=' in item) if tagpart.startswith('@') else {}
+        command_line = rest if tagpart.startswith('@') else line
+        parts = command_line.split(' ', 3)
+        if len(parts) < 3:
+            return
+        command, channel = parts[1], parts[2].lstrip('#')
+        room_id = tags.get('room-id', '')
+        if room_id and self._pipeline:
+            self._pipeline.ensure_channel_emotes(room_id, channel)
+        if command not in ('PRIVMSG', 'USERNOTICE'):
+            return
+        notice = tags.get('msg-id', '')
+        if command == 'USERNOTICE' and notice not in ('sub', 'resub', 'subgift', 'submysterygift', 'raid'):
+            return
         prefix = rest if tags else line
         username = tags_decode(tags.get('display-name', '')) or prefix.lstrip(':').split('!', 1)[0]
-        text = line.split(' PRIVMSG ', 1)[1].split(' :', 1)[1]
+        text = parts[3][1:] if len(parts) > 3 and parts[3].startswith(':') else ''
         try:
             timestamp = int(tags.get('tmi-sent-ts', '')) / 1000
         except ValueError:
             timestamp = time.time()
-        self._bus.publish_message(ChatMessage(tags.get('id', ''), 'twitch', clean(username), clean(text), timestamp, color(tags.get('color', '')), [clean(x.split('/')[0]) for x in tags.get('badges', '').split(',') if x]))
+        badges = [clean(x.split('/')[0]) for x in tags.get('badges', '').split(',') if x]
+        roles = [role for role in ('broadcaster', 'moderator', 'vip', 'subscriber') if role in badges or (role == 'moderator' and tags.get('mod') == '1')]
+        event = 'message' if command == 'PRIVMSG' else 'raid' if notice == 'raid' else 'subscription'
+        metadata = {key: clean(tags.get('msg-param-' + key, '')) for key in ('months', 'viewers', 'sub-plan') if tags.get('msg-param-' + key)}
+        self._publish(ChatMessage(tags.get('id', ''), 'twitch', clean(username), clean(text), timestamp, color(tags.get('color', '')), badges, event_type=event, author_id=clean(tags.get('user-id', '')), channel=clean(channel), roles=roles, system_text=clean(tags_decode(tags.get('system-msg', ''))), metadata=metadata, segments=parse_twitch_emotes(text, tags.get('emotes', ''))))
