@@ -12,7 +12,7 @@ from connectors import create_connectors, shutdown_connectors
 from connectors.backoff import backoff, cooldown
 from connectors.sanitize import clean, color
 from connectors.twitch import TwitchConnector, channel_name
-from connectors.youtube import YouTubeConnector, video_id, json_stream
+from connectors.youtube import YouTubeConnector, video_id
 from connectors.tiktok import TikTokConnector, username
 from connectors.runtime import RetryError
 
@@ -68,31 +68,6 @@ def test_video_id(value):
 def test_names():
     assert channel_name('https://twitch.tv/Foo') == 'foo'
     assert username('https://www.tiktok.com/@foo/live') == 'foo'
-
-
-@pytest.mark.asyncio
-async def test_stream_parser():
-    class Response:
-        async def aiter_text(self):
-            for x in ['[{"items":', ' []}, {"nextPage', 'Token":"abc"}]']:
-                yield x
-    assert [x async for x in json_stream(Response())] == [{'items': []}, {'nextPageToken': 'abc'}]
-
-
-def test_youtube_process_dedup_and_redaction():
-    b = ChatEventBus()
-    c = YouTubeConnector(b)
-    p = {}
-    payload = {'nextPageToken':'next', 'items':[{'id':'same', 'snippet':{'displayMessage':'<hello>'}, 'authorDetails':{'displayName':'"a"'}}]}
-    c._process(payload, p)
-    c._process(payload, p)
-    assert p['pageToken'] == 'next'
-    assert len(b.get_recent_messages()) == 1
-    assert b.get_recent_messages()[0].text == '&lt;hello&gt;'
-    with pytest.raises(RetryError) as e:
-        c._check(SimpleNamespace(status_code=429, headers={'Retry-After':'90'}))
-    assert e.value.delay == 90
-    assert 'key=' not in str(e.value)
 
 
 def test_twitch_parse():
@@ -172,40 +147,6 @@ async def test_twitch_fallback(monkeypatch):
     assert 'private' not in str(e.value)
 
 @pytest.mark.asyncio
-async def test_youtube_fallback_poll_interval_and_tokens(monkeypatch):
-    import connectors.youtube as youtube
-    calls = []
-    sleeps = []
-    class Response:
-        status_code = 200
-        headers = {}
-        def __init__(self, data=None, status=200): self.data=data; self.status_code=status
-        def json(self): return self.data
-        async def __aenter__(self): return self
-        async def __aexit__(self, *args): pass
-    class Client:
-        def __init__(self, **kwargs): pass
-        async def __aenter__(self): return self
-        async def __aexit__(self, *args): pass
-        async def get(self, url, params):
-            calls.append((url, dict(params)))
-            if url.endswith('/videos'):
-                return Response({'items':[{'liveStreamingDetails':{'activeLiveChatId':'chat'}}]})
-            return Response({'nextPageToken':'next', 'pollingIntervalMillis':90000, 'items':[]})
-        def stream(self, method, url, params):
-            return Response(status=404)
-    async def sleep(seconds):
-        sleeps.append(seconds)
-        raise asyncio.CancelledError()
-    monkeypatch.setattr(youtube.httpx, 'AsyncClient', Client)
-    monkeypatch.setattr(youtube.asyncio, 'sleep', sleep)
-    with pytest.raises(asyncio.CancelledError):
-        await YouTubeConnector(ChatEventBus())._connect('abcdefghijk', 'secret')
-    assert sleeps == [90]
-    assert calls[1][1]['liveChatId'] == 'chat'
-
-
-@pytest.mark.asyncio
 async def test_tiktok_comment_and_lifecycle():
     from TikTokLive.events import CommentEvent, ConnectEvent, DisconnectEvent, LiveEndEvent
     class Client:
@@ -226,34 +167,6 @@ async def test_tiktok_comment_and_lifecycle():
     assert bus.get_recent_messages()[0].username == '&lt;Nick&gt;'
     assert bus.get_recent_messages()[0].message_id == '42'
     assert bus.get_status('tiktok').detail == 'TikTok live stream ended.'
-
-@pytest.mark.asyncio
-async def test_youtube_stream_reopens_with_next_page_and_deduplicates(monkeypatch):
-    import connectors.youtube as youtube
-    seen = []
-    class Response:
-        status_code=200
-        headers={}
-        def json(self): return {'items':[{'liveStreamingDetails':{'activeLiveChatId':'chat'}}]}
-        async def __aenter__(self): return self
-        async def __aexit__(self, *args): pass
-        async def aiter_text(self):
-            yield '{"nextPageToken":"next","items":[{"id":"one","snippet":{"displayMessage":"hello"},"authorDetails":{}}]}'
-    class Client:
-        def __init__(self, **kwargs): pass
-        async def __aenter__(self): return self
-        async def __aexit__(self, *args): pass
-        async def get(self, *args, **kwargs): return Response()
-        def stream(self, method, url, params):
-            seen.append(dict(params))
-            if len(seen) == 3: raise asyncio.CancelledError()
-            return Response()
-    monkeypatch.setattr(youtube.httpx, 'AsyncClient', Client)
-    bus = ChatEventBus()
-    with pytest.raises(asyncio.CancelledError):
-        await YouTubeConnector(bus)._connect('abcdefghijk', 'secret')
-    assert seen[1]['pageToken'] == 'next'
-    assert len(bus.get_recent_messages()) == 1
 
 @pytest.mark.asyncio
 async def test_twitch_oauth_fallback_through_sessions(monkeypatch):
@@ -313,9 +226,9 @@ def test_shared_runtime_isolates_tiktok_signing_error():
         cs['twitch']._message('@id=tw2;display-name=<T> :t!x PRIVMSG #foo :<twitch>')
         await asyncio.Event().wait()
     async def youtube(channel, secret):
-        cs['youtube']._process({'items':[{'id':'yt','snippet':{'displayMessage':'<youtube>'},'authorDetails':{'displayName':'<Y>'}}]}, {})
+        cs['youtube']._publish(ChatMessage('yt', 'youtube', clean('<Y>'), clean('<youtube>'), time.time()))
         while cs['tiktok'].status.state != 'error': await asyncio.sleep(.01)
-        cs['youtube']._process({'items':[{'id':'yt2','snippet':{'displayMessage':'<youtube>'},'authorDetails':{'displayName':'<Y>'}}]}, {})
+        cs['youtube']._publish(ChatMessage('yt2', 'youtube', clean('<Y>'), clean('<youtube>'), time.time()))
         await asyncio.Event().wait()
     cs['twitch']._connect = twitch
     cs['youtube']._connect = youtube
@@ -355,62 +268,6 @@ def test_manual_restart_interrupts_cooldown():
 
 
 @pytest.mark.asyncio
-async def test_youtube_stream_poll_handoff_and_quota(monkeypatch):
-    import json
-    import connectors.youtube as youtube
-    class Response:
-        headers={}
-        def __init__(self, status=200, payload=None): self.status_code=status; self.payload=payload or {}
-        def json(self): return self.payload
-        async def aread(self): return json.dumps(self.payload).encode()
-        async def __aenter__(self): return self
-        async def __aexit__(self, *args): pass
-        async def aiter_text(self): yield json.dumps(self.payload)
-    item = {'id':'overlap','snippet':{'displayMessage':'<one>'},'authorDetails':{}}
-    class Client:
-        quota = False
-        requests = []
-        streams = 0
-        def __init__(self, **kwargs): pass
-        async def __aenter__(self): return self
-        async def __aexit__(self, *args): pass
-        async def get(self, url, params):
-            self.requests.append((url, dict(params)))
-            if url.endswith('/videos'): return Response(payload={'items':[{'liveStreamingDetails':{'activeLiveChatId':'chat'}}]})
-            return Response(payload={'items':[item, {'id':'two','snippet':{'displayMessage':'two'},'authorDetails':{}}], 'pollingIntervalMillis':1000, 'offlineAt':'2026-01-01T00:00:00Z'})
-        def stream(self, method, url, params):
-            self.streams += 1
-            if self.quota:
-                return Response(403, {'error':{'errors':[{'reason':'quotaExceeded'}]}})
-            return Response(payload={'nextPageToken':'next','items':[item]}) if self.streams == 1 else Response(404)
-    monkeypatch.setattr(youtube.httpx, 'AsyncClient', Client)
-    from connectors.runtime import StopConnection
-    bus = ChatEventBus()
-    c = YouTubeConnector(bus)
-    with pytest.raises(StopConnection): await c._connect('abcdefghijk','private')
-    assert Client.requests[-1][1]['pageToken'] == 'next'
-    assert [m.message_id for m in bus.get_recent_messages()] == ['overlap','two']
-    assert c.status.state == 'disconnected' and 'ended' in c.status.detail
-    Client.quota = True
-    Client.requests = []
-    with pytest.raises(RetryError) as e: await c._connect('abcdefghijk','private')
-    assert e.value.delay > 30 and len(Client.requests) == 1
-    assert 'private' not in str(e.value)
-
-
-def test_youtube_badges_text_shorts_and_offline():
-    from connectors.runtime import StopConnection
-    assert video_id('https://m.youtube.com/shorts/abcdefghijk?feature=share') == 'abcdefghijk'
-    bus = ChatEventBus()
-    c = YouTubeConnector(bus)
-    payload = {'items':[{'id':'x','snippet':{'textMessageDetails':{'messageText':'<hi>'}},'authorDetails':{'isChatOwner':True,'isChatModerator':True,'isChatSponsor':True,'isVerified':True}}], 'offlineAt':'ended'}
-    with pytest.raises(StopConnection): c._process(payload, {})
-    m = bus.get_recent_messages()[0]
-    assert m.text == '&lt;hi&gt;' and m.badges == ['owner','mod','sponsor','verified']
-    assert c.status.state == 'disconnected'
-
-
-@pytest.mark.asyncio
 async def test_tiktok_broken_retry_after_property():
     class SignatureRateLimitError(Exception):
         response=SimpleNamespace(headers={})
@@ -437,11 +294,3 @@ def test_live_smoke_skips_missing_youtube_credentials_without_sleep(monkeypatch,
     monkeypatch.setitem(main.__globals__, 'time', SimpleNamespace(sleep=lambda _: pytest.fail('No platform should wait')))
     main()
     assert 'youtube: SKIPPED (missing credentials)' in capsys.readouterr().out
-
-
-@pytest.mark.asyncio
-async def test_youtube_quota_header_does_not_reduce_cooldown():
-    c = YouTubeConnector(ChatEventBus())
-    with pytest.raises(RetryError) as e:
-        c._check(SimpleNamespace(status_code=403, headers={'Retry-After':'5'}))
-    assert e.value.delay >= 60

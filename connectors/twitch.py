@@ -32,12 +32,70 @@ def tags_decode(value):
     return result
 
 
+TWITCH_GQL_URL = 'https://gql.twitch.tv/gql'
+TWITCH_PUBLIC_CLIENT_ID = 'kimne78kx3ncx6brgo4mv6wki5h1ko'
+TWITCH_VIEWER_QUERY = 'query($login: String!) { user(login: $login) { stream { viewersCount } } }'
+VIEWER_POLL_INTERVAL = 30.0
+
+
+def parse_viewer_count(payload) -> tuple[bool, int | None]:
+    """Return (valid, count). valid=False means leave the previous count unchanged."""
+    if not isinstance(payload, dict):
+        return False, None
+    data = payload.get('data')
+    if not isinstance(data, dict):
+        return False, None
+    user = data.get('user')
+    if user is None:
+        return True, None
+    if not isinstance(user, dict):
+        return False, None
+    stream = user.get('stream')
+    if stream is None:
+        return True, None
+    if not isinstance(stream, dict):
+        return False, None
+    count = stream.get('viewersCount')
+    if isinstance(count, bool) or count is None:
+        return False, None
+    try:
+        return True, max(0, int(count))
+    except (TypeError, ValueError):
+        return False, None
+
+
 class AuthError(Exception):
     pass
 
 
 class TwitchConnector(ManagedConnector):
     platform = 'twitch'
+    _viewer_poll_interval = VIEWER_POLL_INTERVAL
+
+    async def _fetch_viewer_count(self, client, channel):
+        try:
+            async with asyncio.timeout(10):
+                response = await client.post(
+                    TWITCH_GQL_URL,
+                    headers={'Client-ID': TWITCH_PUBLIC_CLIENT_ID},
+                    json={'query': TWITCH_VIEWER_QUERY, 'variables': {'login': channel}},
+                )
+            if response.status_code != 200:
+                return
+            payload = response.json()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return
+        valid, count = parse_viewer_count(payload)
+        if valid:
+            self._set_viewer_count(count)
+
+    async def _poll_viewers(self, channel):
+        async with httpx.AsyncClient() as client:
+            while True:
+                await self._fetch_viewer_count(client, channel)
+                await asyncio.sleep(self._viewer_poll_interval)
 
     async def _connect(self, channel, secret):
         channel = channel_name(channel)
@@ -86,12 +144,17 @@ class TwitchConnector(ManagedConnector):
                             if f' join #{channel}' in line.lower():
                                 joined = True
                 self._status('connected')
-                async for data in ws:
-                    for line in data.splitlines():
-                        if line.startswith('PING'):
-                            await ws.send('PONG' + line[4:])
-                        else:
-                            self._message(line)
+                poll_task = asyncio.create_task(self._poll_viewers(channel))
+                try:
+                    async for data in ws:
+                        for line in data.splitlines():
+                            if line.startswith('PING'):
+                                await ws.send('PONG' + line[4:])
+                            else:
+                                self._message(line)
+                finally:
+                    poll_task.cancel()
+                    await asyncio.gather(poll_task, return_exceptions=True)
             except (TimeoutError, websockets.exceptions.ConnectionClosed) as exc:
                 if not (welcome and joined):
                     raise AuthError() from exc

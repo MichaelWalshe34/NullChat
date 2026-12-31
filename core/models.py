@@ -156,6 +156,7 @@ class ConnectionStatus:
     rate_limited: bool = False
     attempt: int = 0
     updated_at: float = 0.0
+    viewer_count: int | None = None
 
 
 @dataclass(slots=True)

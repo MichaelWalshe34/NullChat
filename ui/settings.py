@@ -22,12 +22,11 @@ from ui.theme import PLATFORM_NAME, STATUS_COLOR
 
 TARGET_FIELDS = {
     "twitch": ("twitch_channel", "Channel", "Channel name"),
-    "youtube": ("youtube_video", "Video ID or URL", "Video ID or live URL"),
+    "youtube": ("youtube_video", "Channel, URL, or Video ID", "@handle, live URL, or video ID"),
     "tiktok": ("tiktok_username", "Username", "@username"),
 }
 SECRET_FIELDS = {
     "twitch": ("twitch_oauth_token", "OAuth token (optional)"),
-    "youtube": ("youtube_api_key", "Data API key"),
 }
 PROVIDER_NAMES = {"twitch": "Twitch native", "7tv": "7TV", "bttv": "BetterTTV", "ffz": "FrankerFaceZ"}
 TAB_NAMES = ("Connections", "Appearance", "Emotes & Filters", "Streamer Tools", "Presets")
@@ -42,6 +41,8 @@ def plain_label(text: str = "", name: str = "") -> QLabel:
 
 def status_detail(status: ConnectionStatus, retry: int) -> str:
     parts = [status.detail] if status.detail else []
+    if status.state == "connected" and status.viewer_count is not None:
+        parts.append(f"{status.viewer_count:,} viewers")
     if status.rate_limited:
         parts.append("Rate limited")
     if retry > 0:

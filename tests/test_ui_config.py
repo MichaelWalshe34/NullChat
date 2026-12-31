@@ -213,7 +213,7 @@ def test_settings_signals_masking_and_status(window):
     drawer = window.drawer
     assert drawer.isVisible()
     assert drawer.secrets["twitch"].echoMode() == QLineEdit.EchoMode.Password
-    assert drawer.secrets["youtube"].echoMode() == QLineEdit.EchoMode.Password
+    assert "youtube" not in drawer.secrets
     callbacks = Mock()
     drawer.connect_requested.connect(callbacks.connect)
     drawer.disconnect_requested.connect(callbacks.disconnect)

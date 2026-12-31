@@ -98,6 +98,7 @@ class ManagedConnector(BaseConnector):
         super().__init__(bus)
         self._control = threading.RLock()
         self._pipeline = None
+        self._viewer_count: int | None = None
 
     def _publish(self, message):
         if self._pipeline is not None:
@@ -110,7 +111,34 @@ class ManagedConnector(BaseConnector):
         return self._bus.get_status(self.platform)
 
     def _status(self, state, detail=''):
-        self._bus.publish_status(ConnectionStatus(self.platform, state, detail, updated_at=time.time()))
+        if state != 'connected':
+            self._viewer_count = None
+        self._bus.publish_status(
+            ConnectionStatus(
+                self.platform,
+                state,
+                detail,
+                updated_at=time.time(),
+                viewer_count=self._viewer_count,
+            )
+        )
+
+    def _set_viewer_count(self, count: int | None) -> None:
+        self._viewer_count = None if count is None else max(0, int(count))
+        current = self.status
+        if current.state == 'connected':
+            self._bus.publish_status(
+                ConnectionStatus(
+                    self.platform,
+                    current.state,
+                    current.detail,
+                    retry_in_seconds=current.retry_in_seconds,
+                    rate_limited=current.rate_limited,
+                    attempt=current.attempt,
+                    updated_at=time.time(),
+                    viewer_count=self._viewer_count,
+                )
+            )
 
     def start(self, channel_or_id, secret=None):
         with self._control:
@@ -134,12 +162,13 @@ class ManagedConnector(BaseConnector):
             except StopConnection:
                 return
             except Exception as exc:
+                self._viewer_count = None
                 delay = max(backoff(attempt), getattr(exc, 'delay', 0))
                 attempt += 1
                 deadline = time.monotonic() + delay
                 while True:
                     remaining = max(0.0, deadline - time.monotonic())
-                    self._bus.publish_status(ConnectionStatus(self.platform, 'error', self._safe_error(exc), remaining, getattr(exc, 'delay', 0) > 0, attempt, time.time()))
+                    self._bus.publish_status(ConnectionStatus(self.platform, 'error', self._safe_error(exc), remaining, getattr(exc, 'delay', 0) > 0, attempt, time.time(), viewer_count=None))
                     if remaining <= 0:
                         break
                     await asyncio.sleep(min(max(0.001, self._tick_interval), remaining))

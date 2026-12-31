@@ -39,6 +39,20 @@ def _roles(user):
     return [role for field, role in (('is_moderator', 'moderator'), ('is_subscriber', 'subscriber'), ('is_broadcaster', 'broadcaster')) if getattr(user, field, False)]
 
 
+def _extract_viewer_count(event) -> int | None:
+    for attr in ('m_total', 'viewer_count', 'total'):
+        raw = getattr(event, attr, None)
+        if raw is None or isinstance(raw, bool):
+            continue
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if value >= 0:
+            return value
+    return None
+
+
 class TikTokConnector(ManagedConnector):
     platform = 'tiktok'
 
@@ -74,6 +88,14 @@ class TikTokConnector(ManagedConnector):
             event_class = getattr(tiktok_events, event_name, None)
             if event_class is not None:
                 client.on(event_class)(subscription)
+
+        room_user_seq = getattr(tiktok_events, 'RoomUserSeqEvent', None)
+        if room_user_seq is not None:
+            @client.on(room_user_seq)
+            async def viewers(event):
+                count = _extract_viewer_count(event)
+                if count is not None:
+                    self._set_viewer_count(count)
 
         @client.on(ConnectEvent)
         async def connected(event):

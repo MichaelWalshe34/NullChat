@@ -97,7 +97,29 @@ def test_connector_event_enrichment(tmp_path):
     twitch._message('@id=2;display-name=Bob;msg-id=raid;msg-param-viewers=12;msg-param-viewerCount=13;msg-param-displayName=Raider :tmi.twitch.tv USERNOTICE #abc')
     youtube = YouTubeConnector(bus)
     youtube._pipeline = p
-    youtube._process({'items': [{'id': '3', 'snippet': {'type': 'newSponsorEvent', 'displayMessage': 'Joined'}, 'authorDetails': {'displayName': 'A', 'isChatModerator': True}}]}, {})
+    youtube._process_chat_payload({
+        'continuationContents': {
+            'liveChatContinuation': {
+                'actions': [{
+                    'addChatItemAction': {
+                        'item': {
+                            'liveChatMembershipItemRenderer': {
+                                'id': '3',
+                                'authorName': {'simpleText': 'A'},
+                                'headerPrimaryText': {'runs': [{'text': 'Joined'}]},
+                                'authorBadges': [{
+                                    'liveChatAuthorBadgeRenderer': {
+                                        'icon': {'iconType': 'MODERATOR'},
+                                        'tooltip': 'Moderator',
+                                    }
+                                }],
+                            }
+                        }
+                    }
+                }]
+            }
+        }
+    }, 'vid12345678')
     events = bus.drain_messages()
     assert [m.event_type for m in events] == ['subscription', 'raid', 'subscription']
     assert events[0].system_text == 'Bob subscribed' and 'moderator' in events[0].highlights

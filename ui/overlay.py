@@ -32,6 +32,19 @@ def _prefix(platform: str) -> str:
     return f"[{PLATFORM_LABEL.get(platform, '?')}]  "
 
 
+def format_viewer_count(count: int | None) -> str:
+    if count is None or isinstance(count, bool) or count < 0:
+        return ""
+    if count < 1_000:
+        return str(count)
+    if count < 1_000_000:
+        scaled = round(count / 1_000, 1)
+        if scaled >= 1_000:
+            return f"{scaled / 1_000:.1f}".removesuffix(".0") + "M"
+        return f"{scaled:.1f}".removesuffix(".0") + "K"
+    return f"{round(count / 1_000_000, 1):.1f}".removesuffix(".0") + "M"
+
+
 class ChatFeedModel(QAbstractListModel):
     def __init__(self, parent=None, limit=500) -> None:
         super().__init__(parent)
@@ -343,45 +356,46 @@ class OverlayWindow(QWidget):
         self.header = QFrame(objectName="header")
         self.header.installEventFilter(self)
         self.toolbar = toolbar = QHBoxLayout(self.header)
-        toolbar.setContentsMargins(6, 4, 4, 4)
+        toolbar.setContentsMargins(5, 4, 3, 4)
         toolbar.setSpacing(3)
-        brand = plain_label("NullChat", "brand")
+        self.brand = brand = plain_label("NullChat", "brand")
         brand.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Preferred)
         brand.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         toolbar.addWidget(brand)
         self.status_dots = {}
         for platform, tag in PLATFORM_LABEL.items():
             dot = self.status_dots[platform] = plain_label(f"●{tag}")
+            dot.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
             dot.installEventFilter(self)
             toolbar.addWidget(dot)
         toolbar.addStretch(1)
 
-        self.pin_button = self._button("Pin", "Pin on Top", 33)
+        self.pin_button = self._button("Pin", "Pin on Top", 30)
         self.pin_button.setCheckable(True)
         self.pin_button.toggled.connect(self.set_pinned)
         toolbar.addWidget(self.pin_button)
 
         self.opacity_slider = QSlider(Qt.Orientation.Horizontal)
         self.opacity_slider.setAccessibleName("Window opacity")
-        self.opacity_slider.setFixedWidth(46)
+        self.opacity_slider.setFixedWidth(36)
         self.opacity_slider.setRange(25, 100)
         self.opacity_slider.valueChanged.connect(lambda value: self.set_opacity(value / 100))
         toolbar.addWidget(self.opacity_slider)
 
-        self.lock_button = self._button("◇", "Enable click-through", 23)
+        self.lock_button = self._button("◇", "Enable click-through", 22)
         self.lock_button.setCheckable(True)
         self.lock_button.toggled.connect(self.click_through_requested)
         toolbar.addWidget(self.lock_button)
-        self.sidebar_button = self._button("☰", "Search, filters and navigation", 23)
+        self.sidebar_button = self._button("☰", "Search, filters and navigation", 22)
         self.sidebar_button.setCheckable(True)
         toolbar.addWidget(self.sidebar_button)
-        self.settings_button = self._button("⚙", "Settings", 23)
+        self.settings_button = self._button("⚙", "Settings", 22)
         self.settings_button.setCheckable(True)
         toolbar.addWidget(self.settings_button)
-        self.minimize = self._button("–", "Minimize", 23)
+        self.minimize = self._button("–", "Minimize", 22)
         self.minimize.clicked.connect(self.showMinimized)
         toolbar.addWidget(self.minimize)
-        close = self._button("×", "Close", 23)
+        close = self._button("×", "Close", 22)
         close.setObjectName("close")
         close.clicked.connect(self.close)
         toolbar.addWidget(close)
@@ -497,7 +511,7 @@ class OverlayWindow(QWidget):
         if a.max_visible_messages != self.model.limit:
             self.model.limit = a.max_visible_messages
             self._apply_filter()
-        self.toolbar.setContentsMargins(6, 1 if a.minimal_header else 4, 4, 1 if a.minimal_header else 4)
+        self.toolbar.setContentsMargins(5, 1 if a.minimal_header else 4, 3, 1 if a.minimal_header else 4)
         for dot in self.status_dots.values():
             dot.setVisible(a.show_header_status and not a.minimal_header)
         self.opacity_slider.setVisible(a.show_header_opacity and not a.minimal_header)
@@ -655,16 +669,27 @@ class OverlayWindow(QWidget):
         self._statuses[status.platform] = status, monotonic()
         self._update_statuses()
 
+    def _status_dot_text(self, status: ConnectionStatus, compact: bool) -> str:
+        count = format_viewer_count(status.viewer_count) if status.state == "connected" else ""
+        if compact:
+            return f"●{count}" if count else "●"
+        base = f"●{PLATFORM_LABEL[status.platform]}"
+        return f"{base} {count}" if count else base
+
     def _update_statuses(self):
         now = monotonic()
         ticking = False
+        compact = self.width() < 380
         for status, started in self._statuses.values():
             retry = max(0, ceil(status.retry_in_seconds - (now - started)))
             ticking |= retry > 0
             dot = self.status_dots[status.platform]
             color = STATUS_COLOR[status.state]
+            dot.setText(self._status_dot_text(status, compact))
             dot.setStyleSheet(f"color: {color}; font-size: 10px; font-weight: 700;")
             description = f"{PLATFORM_NAME[status.platform]}: {status.state}"
+            if status.state == "connected" and status.viewer_count is not None:
+                description += f" · {status.viewer_count:,} viewers"
             dot.setAccessibleName(description)
             # Only controlled tokens enter Qt's auto-formatted tooltip.
             detail = description
@@ -689,9 +714,13 @@ class OverlayWindow(QWidget):
 
     def resizeEvent(self, event):
         compact = event.size().width() < 380
+        self.brand.setVisible(not compact)
+        self.toolbar.setSpacing(2 if compact else 3)
         for platform, dot in self.status_dots.items():
-            dot.setText("●" if compact else f"●{PLATFORM_LABEL[platform]}")
-        self.opacity_slider.setFixedWidth(27 if compact else 46)
+            entry = self._statuses.get(platform)
+            status = entry[0] if entry else ConnectionStatus(platform, "disconnected")
+            dot.setText(self._status_dot_text(status, compact))
+        self.opacity_slider.setFixedWidth(24 if compact else 36)
         super().resizeEvent(event)
 
     def showEvent(self, event):
