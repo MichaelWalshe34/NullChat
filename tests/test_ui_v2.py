@@ -461,7 +461,10 @@ def test_build_overlay_injects_pipeline_and_wires_filter_and_shutdown(app, tmp_p
         assert overlay.drawer.provider_labels["7tv"].text() == "Ready"
         overlay.search.setText("wave")
         pipeline.search_recent.return_value = chat(1, 2)
-        QTest.qWait(180)
+        for _ in range(100):
+            if pipeline.search_recent.called:
+                break
+            QTest.qWait(20)
         assert pipeline.search_recent.call_args.args[0].text == "wave"
         assert overlay.model.rowCount() == 1
     finally:

@@ -136,9 +136,9 @@ async def test_twitch_gql_polling_updates_clears_swallows_errors_and_cancels(mon
 
     orig_set = connector._set_viewer_count
 
-    def track_set(count):
+    def track_set(count, **kwargs):
         poll_events.append(count)
-        orig_set(count)
+        orig_set(count, **kwargs)
 
     orig_poll = connector._poll_viewers
 
@@ -259,6 +259,8 @@ def test_tiktok_extract_viewer_count_fallbacks():
 
 
 def test_overlay_header_pills_normal_and_compact_and_tooltips(window, app):
+    window.settings.appearance.theme_id = "null_default"
+    window.apply_appearance()
     window.resize(440, 660)
     app.processEvents()
     window.set_status(ConnectionStatus("twitch", "connected", viewer_count=1234))
@@ -315,3 +317,59 @@ def test_settings_youtube_field_no_secret_and_viewer_count(window, app):
     window.set_status(ConnectionStatus("twitch", "disconnected"))
     assert drawer.details["twitch"].text() == ""
     assert not drawer.details["twitch"].isVisible()
+
+
+@pytest.mark.asyncio
+async def test_live_stream_metadata_and_offline():
+    from connectors.twitch import parse_stream_start
+    from unittest.mock import AsyncMock
+
+    connector = TwitchConnector(ChatEventBus())
+    connector._status("connected")
+    client = AsyncMock()
+    response = Mock(status_code=200)
+    client.post.return_value = response
+    stream = {"createdAt": "2025-01-01T01:00:00+01:00", "viewersCount": 0}
+    response.json.return_value = {"data": {"user": {"stream": stream}}}
+    await connector._fetch_viewer_count(client, "example")
+    assert client.post.call_args.kwargs["json"]["variables"] == {"login": "example"}
+    assert connector.status.stream_started_at == 1735689600
+    assert connector.status.viewer_count == 0
+    response.status_code = 503
+    await connector._fetch_viewer_count(client, "example")
+    assert connector.status.stream_started_at == 1735689600
+    response.status_code = 200
+    response.json.return_value = {"data": {"user": {"stream": None}}}
+    await connector._fetch_viewer_count(client, "example")
+    assert connector.status.stream_started_at is None
+    for value in ("bad", None, "2025-01-01", "2999-01-01T00:00:00Z"):
+        assert parse_stream_start({"createdAt": value}) is None
+
+
+def test_clock_and_theme_switch(window, monkeypatch):
+    monkeypatch.setattr("ui.overlay.time", lambda: 200000)
+    window.resize(334, 440)
+    window.settings.appearance.minimal_header = True
+    window.apply_appearance()
+    assert window.emblem.isVisible() and not window.emblem.pixmap().isNull()
+    assert window.uptime.isHidden()
+    window.set_status(ConnectionStatus("twitch", "connected", viewer_count=42, stream_started_at=110000))
+    assert window.uptime.text() == "LIVE 25:00:00"
+    assert window.status_dots["twitch"].text() == "●TW 42"
+    assert window.clock.isActive()
+    window.header.hide()
+    window.settings.appearance.show_header_status = False
+    window.settings.appearance.theme_id = "null_default"
+    window.apply_appearance()
+    assert window.emblem.isHidden() and window.uptime.isVisible()
+    monkeypatch.setattr("ui.overlay.time", lambda: 200001)
+    window._refresh_clock()
+    assert window.uptime.text() == "LIVE 25:00:01"
+    _, received = window._statuses["twitch"]
+    monkeypatch.setattr("ui.overlay.monotonic", lambda: received + 91)
+    window._refresh_clock()
+    assert window.metrics.isHidden() and not window.clock.isActive()
+    window.set_status(ConnectionStatus("twitch", "connected", stream_started_at=200000))
+    assert window.uptime.text() == "LIVE 00:00:01"
+    window.set_status(ConnectionStatus("twitch", "connecting"))
+    assert window.uptime.isHidden() and not window.clock.isActive()

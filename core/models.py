@@ -157,6 +157,7 @@ class ConnectionStatus:
     attempt: int = 0
     updated_at: float = 0.0
     viewer_count: int | None = None
+    stream_started_at: float | None = None
 
 
 @dataclass(slots=True)

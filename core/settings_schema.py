@@ -81,9 +81,21 @@ class ThemePreset:
 
 
 BUILTIN_THEMES: dict[str, ThemePreset] = {
+    "norb": ThemePreset(
+        theme_id="norb",
+        name="Null",
+        description="Norb green and lilac on deep pine.",
+        colors=ThemeColors(
+            background="#0D1516", surface="#162324", surface_alt="#213335",
+            text="#EFF9F4", text_muted="#A9C1BB", border="#314947", shadow="#060D10",
+            accent_primary="#AEF6B2", accent_secondary="#D1B6FA",
+            twitch="#D1B6FA", youtube="#FFA3AB", tiktok="#83EBD7",
+            message_text="#E1EEE8", highlight_mention="#AEF6B2",
+        ),
+    ),
     "null_default": ThemePreset(
         theme_id="null_default",
-        name="Null",
+        name="Classic",
         description="Signature translucent charcoal with mint and lilac accents.",
         colors=ThemeColors(),
     ),
@@ -285,7 +297,7 @@ def sanitize_theme_colors(raw: object, base: ThemeColors | None = None) -> Theme
 
 @dataclass(slots=True)
 class AppearanceSettings:
-    theme_id: str = "null_default"
+    theme_id: str = "norb"
     custom_colors: dict[str, str] = field(default_factory=dict)
     density: str = "comfortable"
     font_family: str = "Segoe UI"

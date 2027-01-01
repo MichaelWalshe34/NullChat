@@ -59,6 +59,8 @@ def build_stylesheet(appearance: AppearanceSettings) -> str:
     QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {{ image: url("{ASSET_DIR}/spinbox-down.svg"); }}
     #header QPushButton {{ font-size: 12px; padding: 0 3px; min-height: 0; }}
     #brand {{ font-size: 13px; }}
+    #uptime {{ color: {c.accent_primary}; font-family: "Consolas"; font-size: 12px; font-weight: 700; }}
+    #metrics {{ background: transparent; }}
     QPushButton:hover, QTabBar::tab:hover {{ color: {c.accent_primary}; }}
     QPushButton:checked, #primary, #save, QTabBar::tab:selected {{
         background: {c.accent_primary}; color: {c.background}; font-weight: 700;

@@ -123,7 +123,7 @@ class ManagedConnector(BaseConnector):
             )
         )
 
-    def _set_viewer_count(self, count: int | None) -> None:
+    def _set_viewer_count(self, count: int | None, *, stream_started_at: float | None = None) -> None:
         self._viewer_count = None if count is None else max(0, int(count))
         current = self.status
         if current.state == 'connected':
@@ -137,6 +137,7 @@ class ManagedConnector(BaseConnector):
                     attempt=current.attempt,
                     updated_at=time.time(),
                     viewer_count=self._viewer_count,
+                    stream_started_at=stream_started_at,
                 )
             )
 

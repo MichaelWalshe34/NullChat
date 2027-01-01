@@ -1,6 +1,7 @@
 ﻿import asyncio
 import random
 import time
+from datetime import datetime
 from urllib.parse import urlparse
 
 import httpx
@@ -34,7 +35,7 @@ def tags_decode(value):
 
 TWITCH_GQL_URL = 'https://gql.twitch.tv/gql'
 TWITCH_PUBLIC_CLIENT_ID = 'kimne78kx3ncx6brgo4mv6wki5h1ko'
-TWITCH_VIEWER_QUERY = 'query($login: String!) { user(login: $login) { stream { viewersCount } } }'
+TWITCH_VIEWER_QUERY = 'query($login: String!) { user(login: $login) { stream { viewersCount createdAt } } }'
 VIEWER_POLL_INTERVAL = 30.0
 
 
@@ -64,6 +65,21 @@ def parse_viewer_count(payload) -> tuple[bool, int | None]:
         return False, None
 
 
+def parse_stream_start(stream) -> float | None:
+    value = stream.get('createdAt') if isinstance(stream, dict) else None
+    if not isinstance(value, str):
+        return None
+    try:
+        started = datetime.fromisoformat(value)
+        if started.tzinfo is not None:
+            stamp = started.timestamp()
+            if 0 < stamp <= time.time():
+                return stamp
+    except (ValueError, OverflowError, OSError):
+        pass
+    return None
+
+
 class AuthError(Exception):
     pass
 
@@ -89,7 +105,9 @@ class TwitchConnector(ManagedConnector):
             return
         valid, count = parse_viewer_count(payload)
         if valid:
-            self._set_viewer_count(count)
+            user = payload['data'].get('user')
+            start = parse_stream_start(user.get('stream') if user else None)
+            self._set_viewer_count(count, stream_started_at=start)
 
     async def _poll_viewers(self, channel):
         async with httpx.AsyncClient() as client:

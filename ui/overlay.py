@@ -5,12 +5,12 @@ from dataclasses import asdict
 from datetime import datetime
 from html import unescape
 from math import ceil
-from time import monotonic
+from time import monotonic, time
 
 from PySide6.QtCore import (
     QAbstractListModel, QEvent, QModelIndex, QPoint, QPointF, QRect, QRectF, QSignalBlocker, QSize, Qt, QTimer, Signal,
 )
-from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPainterPath, QPen, QTextCharFormat, QTextFormat, QTextLayout, QTextOption
+from PySide6.QtGui import QPixmap, QColor, QFont, QFontMetricsF, QPainter, QPainterPath, QPen, QTextCharFormat, QTextFormat, QTextLayout, QTextOption
 from PySide6.QtWidgets import (
     QAbstractItemView, QFrame, QHBoxLayout, QLineEdit, QListView, QPushButton, QSlider,
     QSizeGrip, QSizePolicy, QStackedWidget, QStyledItemDelegate, QVBoxLayout, QWidget,
@@ -21,7 +21,7 @@ from core.models import ChatMessage, ConnectionStatus, SearchQuery, sanitize_hex
 from core.settings_schema import AppSettings, AppearanceSettings, app_settings_from_dict, resolve_theme_colors
 from ui.emote_pool import EmoteAssetPool
 from ui.settings import SettingsDrawer, plain_label
-from ui.theme import PLATFORM_LABEL, PLATFORM_NAME, STATUS_COLOR, build_stylesheet
+from ui.theme import ASSET_DIR, PLATFORM_LABEL, PLATFORM_NAME, STATUS_COLOR, build_stylesheet
 from ui.win32_tools import restore_window_to_screen, set_always_on_top
 
 EDGE = Qt.Edge
@@ -358,16 +358,31 @@ class OverlayWindow(QWidget):
         self.toolbar = toolbar = QHBoxLayout(self.header)
         toolbar.setContentsMargins(5, 4, 3, 4)
         toolbar.setSpacing(3)
+        self.emblem = plain_label()
+        self.emblem.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.emblem.setPixmap(QPixmap(f"{ASSET_DIR}/norb.png").scaledToWidth(24, Qt.TransformationMode.SmoothTransformation))
+        toolbar.addWidget(self.emblem)
         self.brand = brand = plain_label("NullChat", "brand")
         brand.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Preferred)
         brand.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         toolbar.addWidget(brand)
+        self.metrics = QFrame(objectName="metrics")
+        stats = QHBoxLayout(self.metrics)
+        stats.setContentsMargins(6, 0, 6, 0)
+        stats.setSpacing(10)
+        self.uptime = plain_label("", "uptime")
+        self.uptime.setToolTip("Time live on Twitch")
+        stats.addWidget(self.uptime)
+        stats.addStretch()
+        self.clock = QTimer(self)
+        self.clock.setInterval(1000)
+        self.clock.timeout.connect(self._refresh_clock)
         self.status_dots = {}
         for platform, tag in PLATFORM_LABEL.items():
             dot = self.status_dots[platform] = plain_label(f"●{tag}")
             dot.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
             dot.installEventFilter(self)
-            toolbar.addWidget(dot)
+            stats.addWidget(dot)
         toolbar.addStretch(1)
 
         self.pin_button = self._button("Pin", "Pin on Top", 30)
@@ -400,6 +415,7 @@ class OverlayWindow(QWidget):
         close.clicked.connect(self.close)
         toolbar.addWidget(close)
         body.addWidget(self.header)
+        body.addWidget(self.metrics)
 
         self.sidebar = QFrame(objectName="sidebar")
         sidebar_layout = QVBoxLayout(self.sidebar)
@@ -512,8 +528,10 @@ class OverlayWindow(QWidget):
             self.model.limit = a.max_visible_messages
             self._apply_filter()
         self.toolbar.setContentsMargins(5, 1 if a.minimal_header else 4, 3, 1 if a.minimal_header else 4)
+        self.emblem.setVisible(a.theme_id == "norb")
         for dot in self.status_dots.values():
-            dot.setVisible(a.show_header_status and not a.minimal_header)
+            dot.setVisible(a.show_header_status)
+        self._update_statuses()
         self.opacity_slider.setVisible(a.show_header_opacity and not a.minimal_header)
         for control in (self.minimize, self.lock_button, self.sidebar_button):
             control.setVisible(not a.minimal_header)
@@ -671,20 +689,44 @@ class OverlayWindow(QWidget):
 
     def _status_dot_text(self, status: ConnectionStatus, compact: bool) -> str:
         count = format_viewer_count(status.viewer_count) if status.state == "connected" else ""
-        if compact:
+        if compact and self.settings.appearance.theme_id != "norb":
             return f"●{count}" if count else "●"
         base = f"●{PLATFORM_LABEL[status.platform]}"
         return f"{base} {count}" if count else base
 
+    def _refresh_clock(self):
+        entry = self._statuses.get("twitch")
+        status, received = entry if entry else (None, 0)
+        # Allow two missed 30-second polls, then drop stale live information.
+        live = bool(status and status.state == "connected" and status.stream_started_at
+                    and monotonic() - received < 90)
+        self.metrics.setVisible(live or self.settings.appearance.show_header_status)
+        self.uptime.setVisible(live)
+        if live:
+            elapsed = max(0, int(time() - status.stream_started_at))
+            hours, rest = divmod(elapsed, 3600)
+            self.uptime.setText(f"LIVE {hours:02}:{rest // 60:02}:{rest % 60:02}")
+        else:
+            self.uptime.clear()
+        if live and self.isVisible() and not self.isMinimized():
+            if not self.clock.isActive():
+                self.clock.start()
+        else:
+            self.clock.stop()
+
     def _update_statuses(self):
+        self._refresh_clock()
         now = monotonic()
         ticking = False
+        colors = resolve_theme_colors(self.settings.appearance)
         compact = self.width() < 380
         for status, started in self._statuses.values():
             retry = max(0, ceil(status.retry_in_seconds - (now - started)))
             ticking |= retry > 0
             dot = self.status_dots[status.platform]
             color = STATUS_COLOR[status.state]
+            if self.settings.appearance.theme_id == "norb" and status.state == "connected":
+                color = getattr(colors, status.platform)
             dot.setText(self._status_dot_text(status, compact))
             dot.setStyleSheet(f"color: {color}; font-size: 10px; font-weight: 700;")
             description = f"{PLATFORM_NAME[status.platform]}: {status.state}"
@@ -733,6 +775,7 @@ class OverlayWindow(QWidget):
         self.pool.pause_all()
         self.delegate.pause()
         self._countdown.stop()
+        self.clock.stop()
         super().hideEvent(event)
 
     def changeEvent(self, event):

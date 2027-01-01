@@ -298,11 +298,18 @@ def test_injected_lifecycle_polls_bus_and_saves_on_close(app, tmp_path, shutdown
         connectors["twitch"].start.assert_called_once_with("autostart", "test-private-tw")
         bus.publish_message(chat(1, 2)[0])
         bus.publish_status(ConnectionStatus("twitch", "connected", "Channel connected"))
-        QTest.qWait(150)
+        for _ in range(100):
+            if window.model.rowCount():
+                break
+            QTest.qWait(20)
         assert window.model.rowCount() == 1
         assert window.drawer.status_labels["twitch"].text() == "connected"
         bus.publish_status(ConnectionStatus("twitch", "error", "Error exposing test-private-tw"))
-        QTest.qWait(150)
+        for _ in range(100):
+            if window.drawer.status_labels["twitch"].text() == "error":
+                break
+            QTest.qWait(20)
+        assert window.drawer.status_labels["twitch"].text() == "error"
         assert "test-private-tw" not in window.drawer.details["twitch"].text()
         window.drawer.targets["twitch"].setText("new-channel")
         window.drawer.secrets["twitch"].setText("new-private")

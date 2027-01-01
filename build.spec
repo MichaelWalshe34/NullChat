@@ -17,7 +17,7 @@ spinbox_icons = [(str(Path(SPECPATH) / "ui" / f"spinbox-{direction}.svg"), "ui")
 
 analysis = Analysis(
     ["main.py"],
-    datas=copy_metadata("keyring") + spinbox_icons,
+    datas=copy_metadata("keyring") + spinbox_icons + [("ui/norb.png", "ui")],
     binaries=image_plugins,
     hiddenimports=[
         "keyring.backends.Windows",
